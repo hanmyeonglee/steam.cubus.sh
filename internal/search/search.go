@@ -1,0 +1,1233 @@
+package search
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"math"
+	"net/url"
+	"path"
+	"regexp"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"steam.cubus.sh/internal/db"
+	"steam.cubus.sh/internal/gpuclient"
+	"steam.cubus.sh/internal/media"
+	"steam.cubus.sh/internal/models"
+)
+
+const (
+	DefaultRRFK           = 60
+	ChannelCandidateLimit = 200
+	MaxSearchLimit        = 100
+	MaxSearchOffset       = 5000
+)
+
+var validAliasRe = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
+
+// RankedItem represents one fused item returned by ReciprocalRankFusion.
+type RankedItem struct {
+	AppID        int64
+	RRFScore     float64
+	ChannelRanks map[string]int
+}
+
+// EscapeLike escapes backslash first, then SQL LIKE wildcards % and _.
+func EscapeLike(value string) string {
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return "%" + r.Replace(value) + "%"
+}
+
+// ReciprocalRankFusion fuses independent ranked appid lists deterministically.
+func ReciprocalRankFusion(rankedLists map[string][]int64, k int, weights map[string]float64) ([]RankedItem, error) {
+	if k <= 0 {
+		return nil, errors.New("RRF constant k must be > 0")
+	}
+
+	scores := make(map[int64]float64)
+	ranksByApp := make(map[int64]map[string]int)
+
+	for channel, appids := range rankedLists {
+		weight := 1.0
+		if weights != nil {
+			if w, ok := weights[channel]; ok {
+				weight = w
+			}
+		}
+		if math.IsNaN(weight) || math.IsInf(weight, 0) || weight <= 0 {
+			continue
+		}
+		seen := make(map[int64]struct{}, len(appids))
+		rank := 0
+		for _, appid := range appids {
+			if _, dup := seen[appid]; dup {
+				continue
+			}
+			seen[appid] = struct{}{}
+			rank++
+			scores[appid] += weight / float64(k+rank)
+			if ranksByApp[appid] == nil {
+				ranksByApp[appid] = make(map[string]int)
+			}
+			ranksByApp[appid][channel] = rank
+		}
+	}
+
+	out := make([]RankedItem, 0, len(scores))
+	for appid, score := range scores {
+		out = append(out, RankedItem{
+			AppID:        appid,
+			RRFScore:     score,
+			ChannelRanks: ranksByApp[appid],
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].RRFScore != out[j].RRFScore {
+			return out[i].RRFScore > out[j].RRFScore
+		}
+		return out[i].AppID < out[j].AppID
+	})
+	return out, nil
+}
+
+// BuildFilterClauses constructs strictly parameterized SQL WHERE clauses ($1, $2, ...) for SearchFilters.
+func BuildFilterClauses(filters *models.SearchFilters, alias string, startArg int) ([]string, []any, error) {
+	if !validAliasRe.MatchString(alias) {
+		return nil, nil, fmt.Errorf("invalid SQL table alias %q", alias)
+	}
+	if filters == nil {
+		return nil, nil, nil
+	}
+	if startArg < 1 {
+		startArg = 1
+	}
+
+	var clauses []string
+	var params []any
+	nextParam := func(v any) string {
+		params = append(params, v)
+		p := fmt.Sprintf("$%d", startArg+len(params)-1)
+		return p
+	}
+
+	if len(filters.Tags) > 0 {
+		lowerTags := make([]string, len(filters.Tags))
+		for i, t := range filters.Tags {
+			lowerTags[i] = strings.ToLower(t)
+		}
+		p := nextParam(lowerTags)
+		clauses = append(clauses, fmt.Sprintf(`EXISTS (
+			SELECT 1
+			FROM title_tags tt
+			JOIN tags tg ON tg.tag_id = tt.tag_id
+			WHERE tt.appid = %s.appid
+			  AND (LOWER(tg.name_en) = ANY(%s) OR LOWER(tg.name_ko) = ANY(%s))
+		)`, alias, p, p))
+	}
+
+	if filters.HasKoreanSubtitles != nil {
+		p := nextParam(*filters.HasKoreanSubtitles)
+		clauses = append(clauses, fmt.Sprintf("%s.has_korean_subtitles = %s", alias, p))
+	}
+	if filters.HasKoreanAudio != nil {
+		p := nextParam(*filters.HasKoreanAudio)
+		clauses = append(clauses, fmt.Sprintf("%s.has_korean_audio = %s", alias, p))
+	}
+	if filters.MinPlaytimeHours != nil {
+		p := nextParam(int(math.Round(*filters.MinPlaytimeHours * 60)))
+		clauses = append(clauses, fmt.Sprintf("%s.median_playtime_minutes IS NOT NULL AND %s.median_playtime_minutes >= %s", alias, alias, p))
+	}
+	if filters.MaxPlaytimeHours != nil {
+		p := nextParam(int(math.Round(*filters.MaxPlaytimeHours * 60)))
+		clauses = append(clauses, fmt.Sprintf("%s.median_playtime_minutes IS NOT NULL AND %s.median_playtime_minutes <= %s", alias, alias, p))
+	}
+	if filters.MinReviews != nil {
+		p := nextParam(*filters.MinReviews)
+		clauses = append(clauses, fmt.Sprintf("%s.reviews_total >= %s", alias, p))
+	}
+	if filters.MaxReviews != nil {
+		p := nextParam(*filters.MaxReviews)
+		clauses = append(clauses, fmt.Sprintf("%s.reviews_total <= %s", alias, p))
+	}
+	if filters.MinPositivePct != nil {
+		p := nextParam(*filters.MinPositivePct)
+		clauses = append(clauses, fmt.Sprintf("%s.review_positive_pct IS NOT NULL AND %s.review_positive_pct >= %s", alias, alias, p))
+	}
+	if filters.MaxPriceCents != nil {
+		p := nextParam(*filters.MaxPriceCents)
+		clauses = append(clauses, fmt.Sprintf("((%s.is_free = TRUE) OR (%s.price_cents IS NOT NULL AND %s.price_cents <= %s))", alias, alias, alias, p))
+	}
+	if filters.IsFree != nil {
+		p := nextParam(*filters.IsFree)
+		clauses = append(clauses, fmt.Sprintf("%s.is_free = %s", alias, p))
+	}
+	if filters.DeckVerified != nil {
+		if *filters.DeckVerified {
+			clauses = append(clauses, fmt.Sprintf("%s.deck_category = 'verified'", alias))
+		} else {
+			clauses = append(clauses, fmt.Sprintf("%s.deck_category <> 'verified'", alias))
+		}
+	}
+	if filters.HasDemo != nil {
+		if *filters.HasDemo {
+			clauses = append(clauses, fmt.Sprintf("EXISTS (SELECT 1 FROM related_apps ra WHERE ra.parent_appid = %s.appid AND ra.app_type = 'demo')", alias))
+		} else {
+			clauses = append(clauses, fmt.Sprintf("NOT EXISTS (SELECT 1 FROM related_apps ra WHERE ra.parent_appid = %s.appid AND ra.app_type = 'demo')", alias))
+		}
+	}
+	if filters.HasOST != nil {
+		if *filters.HasOST {
+			clauses = append(clauses, fmt.Sprintf("EXISTS (SELECT 1 FROM related_apps ra WHERE ra.parent_appid = %s.appid AND ra.app_type = 'soundtrack')", alias))
+		} else {
+			clauses = append(clauses, fmt.Sprintf("NOT EXISTS (SELECT 1 FROM related_apps ra WHERE ra.parent_appid = %s.appid AND ra.app_type = 'soundtrack')", alias))
+		}
+	}
+	if filters.ReleaseAfter != nil && !filters.ReleaseAfter.Time.IsZero() {
+		p := nextParam(filters.ReleaseAfter.Time)
+		clauses = append(clauses, fmt.Sprintf("%s.release_date IS NOT NULL AND %s.release_date >= %s", alias, alias, p))
+	}
+	if filters.ReleaseBefore != nil && !filters.ReleaseBefore.Time.IsZero() {
+		p := nextParam(filters.ReleaseBefore.Time)
+		clauses = append(clauses, fmt.Sprintf("%s.release_date IS NOT NULL AND %s.release_date <= %s", alias, alias, p))
+	}
+	if filters.ExcludeEarlyAccess {
+		clauses = append(clauses, fmt.Sprintf("NOT %s.is_early_access", alias))
+	}
+	if filters.ExcludeComingSoon {
+		clauses = append(clauses, fmt.Sprintf("NOT %s.is_coming_soon", alias))
+	}
+
+	return clauses, params, nil
+}
+
+const titleSummarySelectCols = `
+	t.appid, t.name, t.name_ko, t.short_description, t.short_description_ko,
+	t.release_date, t.is_early_access, t.is_coming_soon, t.is_free,
+	t.price_cents, t.currency, t.developers, t.publishers, t.genres,
+	t.has_korean_ui, t.has_korean_subtitles, t.has_korean_audio,
+	t.metacritic_score, t.review_score_desc, t.reviews_total, t.reviews_positive,
+	t.review_positive_pct, t.median_playtime_minutes, t.deck_category, t.header_image_url,
+	EXISTS (SELECT 1 FROM related_apps ra WHERE ra.parent_appid = t.appid AND ra.app_type = 'demo') AS has_demo,
+	EXISTS (SELECT 1 FROM related_apps ra WHERE ra.parent_appid = t.appid AND ra.app_type = 'soundtrack') AS has_ost,
+	COALESCE(
+		(
+			SELECT ARRAY_AGG(tg.name_en ORDER BY tt.weight DESC)
+			FROM title_tags tt
+			JOIN tags tg ON tg.tag_id = tt.tag_id
+			WHERE tt.appid = t.appid
+		),
+		ARRAY[]::text[]
+	) AS tag_names
+`
+
+// HybridSQLParams holds the inputs for BuildHybridSearchSQL.
+type HybridSQLParams struct {
+	TextQuery        string
+	TextVecLiteral   string
+	VisualVecLiteral string
+	AudioVecLiteral  string
+	Filters          *models.SearchFilters
+	Limit            int
+	Offset           int
+	RRFK             int
+	CandidateLimit   int
+}
+
+// BuildHybridSearchSQL builds the single-SQL hybrid RRF + FTS + HNSW halfvec query.
+func BuildHybridSearchSQL(in HybridSQLParams) (string, []any, []string, error) {
+	if in.RRFK <= 0 {
+		in.RRFK = DefaultRRFK
+	}
+	if in.CandidateLimit <= 0 {
+		in.CandidateLimit = ChannelCandidateLimit
+	}
+
+	filterClauses, params, err := BuildFilterClauses(in.Filters, "t", 1)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	nextParam := func(v any) string {
+		params = append(params, v)
+		return fmt.Sprintf("$%d", len(params))
+	}
+
+	whereSQL := ""
+	if len(filterClauses) > 0 {
+		whereSQL = "WHERE " + strings.Join(filterClauses, " AND ")
+	}
+
+	activeChannels := make([]string, 0, 4)
+	ctes := []string{fmt.Sprintf("filtered_titles AS (SELECT t.appid FROM titles t %s)", whereSQL)}
+	var unionParts []string
+
+	if in.TextQuery != "" {
+		activeChannels = append(activeChannels, "fts")
+		pQuery := nextParam(in.TextQuery)
+		pLike := nextParam(EscapeLike(in.TextQuery))
+		pCand := nextParam(in.CandidateLimit)
+		ctes = append(ctes, fmt.Sprintf(`
+			fts_scored AS (
+				SELECT t.appid,
+				       (
+				           ts_rank_cd(t.fts, websearch_to_tsquery('simple', %s))
+				           + GREATEST(similarity(t.name, %s), similarity(t.name_ko, %s))
+				       ) AS score,
+				       t.reviews_total
+				FROM titles t
+				JOIN filtered_titles ft ON ft.appid = t.appid
+				WHERE t.fts @@ websearch_to_tsquery('simple', %s)
+				   OR t.name ILIKE %s ESCAPE '\'
+				   OR t.name_ko ILIKE %s ESCAPE '\'
+				ORDER BY score DESC, t.reviews_total DESC, t.appid ASC
+				LIMIT %s
+			),
+			fts_ranks AS (
+				SELECT appid,
+				       ROW_NUMBER() OVER (ORDER BY score DESC, reviews_total DESC, appid ASC) AS rnk
+				FROM fts_scored
+				ORDER BY rnk ASC
+			)
+		`, pQuery, pQuery, pQuery, pQuery, pLike, pLike, pCand))
+		unionParts = append(unionParts, "SELECT appid, 'fts' AS channel, rnk FROM fts_ranks")
+	}
+
+	if in.TextVecLiteral != "" {
+		activeChannels = append(activeChannels, "text")
+		pVec := nextParam(in.TextVecLiteral)
+		pCand := nextParam(in.CandidateLimit)
+		ctes = append(ctes, fmt.Sprintf(`
+			text_vec_nearest AS (
+				SELECT e.appid,
+				       (e.embedding <=> %s::halfvec) AS dist
+				FROM title_embeddings_text e
+				JOIN filtered_titles ft ON ft.appid = e.appid
+				ORDER BY e.embedding <=> %s::halfvec ASC
+				LIMIT %s
+			),
+			text_vec_ranks AS (
+				SELECT appid,
+				       ROW_NUMBER() OVER (ORDER BY dist ASC, appid ASC) AS rnk
+				FROM text_vec_nearest
+			)
+		`, pVec, pVec, pCand))
+		unionParts = append(unionParts, "SELECT appid, 'text' AS channel, rnk FROM text_vec_ranks")
+	}
+
+	if in.VisualVecLiteral != "" {
+		activeChannels = append(activeChannels, "visual")
+		pVec := nextParam(in.VisualVecLiteral)
+		pFrameLim := nextParam(in.CandidateLimit * 4)
+		pCand := nextParam(in.CandidateLimit)
+		ctes = append(ctes, fmt.Sprintf(`
+			visual_nearest_frames AS (
+				SELECT v.appid,
+				       (v.embedding <=> %s::halfvec) AS dist
+				FROM title_embeddings_visual v
+				JOIN filtered_titles ft ON ft.appid = v.appid
+				ORDER BY v.embedding <=> %s::halfvec ASC
+				LIMIT %s
+			),
+			visual_best AS (
+				SELECT appid, MIN(dist) AS best_dist
+				FROM visual_nearest_frames
+				GROUP BY appid
+				ORDER BY best_dist ASC, appid ASC
+				LIMIT %s
+			),
+			visual_vec_ranks AS (
+				SELECT appid,
+				       ROW_NUMBER() OVER (ORDER BY best_dist ASC, appid ASC) AS rnk
+				FROM visual_best
+			)
+		`, pVec, pVec, pFrameLim, pCand))
+		unionParts = append(unionParts, "SELECT appid, 'visual' AS channel, rnk FROM visual_vec_ranks")
+	}
+
+	if in.AudioVecLiteral != "" {
+		activeChannels = append(activeChannels, "audio")
+		pVec := nextParam(in.AudioVecLiteral)
+		pCand := nextParam(in.CandidateLimit)
+		ctes = append(ctes, fmt.Sprintf(`
+			audio_vec_nearest AS (
+				SELECT a.appid,
+				       (a.embedding <=> %s::halfvec) AS dist
+				FROM title_embeddings_audio a
+				JOIN filtered_titles ft ON ft.appid = a.appid
+				ORDER BY a.embedding <=> %s::halfvec ASC
+				LIMIT %s
+			),
+			audio_vec_ranks AS (
+				SELECT appid,
+				       ROW_NUMBER() OVER (ORDER BY dist ASC, appid ASC) AS rnk
+				FROM audio_vec_nearest
+			)
+		`, pVec, pVec, pCand))
+		unionParts = append(unionParts, "SELECT appid, 'audio' AS channel, rnk FROM audio_vec_ranks")
+	}
+
+	if len(unionParts) == 0 {
+		pLim := nextParam(in.Limit)
+		pOff := nextParam(in.Offset)
+		sql := fmt.Sprintf(`
+			WITH %s
+			SELECT %s,
+			       0.0::double precision AS rrf_score,
+			       '{}'::jsonb AS channel_ranks,
+			       COUNT(*) OVER () AS total_matches
+			FROM titles t
+			JOIN filtered_titles ft ON ft.appid = t.appid
+			ORDER BY t.reviews_total DESC, t.review_positive_pct DESC NULLS LAST, t.appid ASC
+			LIMIT %s OFFSET %s
+		`, strings.Join(ctes, ", "), titleSummarySelectCols, pLim, pOff)
+		return sql, params, activeChannels, nil
+	}
+
+	pK := nextParam(in.RRFK)
+	ctes = append(ctes, fmt.Sprintf(`
+		all_ranks AS (
+			%s
+		),
+		fused AS (
+			SELECT appid,
+			       SUM(1.0 / (%s + rnk))::double precision AS rrf_score,
+			       jsonb_object_agg(channel, rnk) AS channel_ranks
+			FROM all_ranks
+			GROUP BY appid
+		)
+	`, strings.Join(unionParts, " UNION ALL "), pK))
+
+	pLim := nextParam(in.Limit)
+	pOff := nextParam(in.Offset)
+	sql := fmt.Sprintf(`
+		WITH %s
+		SELECT %s,
+		       f.rrf_score,
+		       f.channel_ranks,
+		       COUNT(*) OVER () AS total_matches
+		FROM fused f
+		JOIN titles t ON t.appid = f.appid
+		ORDER BY f.rrf_score DESC, t.reviews_total DESC, t.appid ASC
+		LIMIT %s OFFSET %s
+	`, strings.Join(ctes, ", "), titleSummarySelectCols, pLim, pOff)
+	return sql, params, activeChannels, nil
+}
+
+// SearchParams configures a SearchTitles call.
+type SearchParams struct {
+	TextQuery   string
+	VisualQuery string
+	AudioQuery  string
+	Filters     *models.SearchFilters
+	Limit       int
+	Offset      int
+}
+
+// Engine defines the high-level search & catalog service contract consumed by web, mcp, and admin.
+type Engine interface {
+	SearchTitles(ctx context.Context, params SearchParams) (models.SearchResult, error)
+	FindSimilarTitles(ctx context.Context, appidOrTitle string, channels []string, includeValveGraph bool, limit int) (*models.SimilarResult, error)
+	GetTitleDetails(ctx context.Context, appid int64) (*models.TitleDetails, error)
+	GetTitleVisualURLs(ctx context.Context, appid int64, maxImages int) ([]models.VisualAsset, error)
+	GetCatalogStats(ctx context.Context, crawlerStatus models.CrawlerStatus, embedderStatus models.EmbedderStatus) (models.CatalogStats, error)
+}
+
+// Service implements Engine backed by PostgreSQL + pgvector and centralized gpu-worker.
+type Service struct {
+	db   *db.Database
+	gpu  gpuclient.Embedder
+	rrfK int
+}
+
+func NewService(database *db.Database, gpu gpuclient.Embedder) *Service {
+	return &Service{
+		db:   database,
+		gpu:  gpu,
+		rrfK: DefaultRRFK,
+	}
+}
+
+func enableHNSWIterativeScan(ctx context.Context, tx pgx.Tx) {
+	if _, err := tx.Exec(ctx, "SAVEPOINT sp_hnsw_iter"); err != nil {
+		return
+	}
+	if _, err := tx.Exec(ctx, "SET LOCAL hnsw.iterative_scan = 'relaxed_order'"); err != nil {
+		_, _ = tx.Exec(ctx, "ROLLBACK TO SAVEPOINT sp_hnsw_iter")
+		return
+	}
+	_, _ = tx.Exec(ctx, "RELEASE SAVEPOINT sp_hnsw_iter")
+}
+
+func (s *Service) SearchTitles(ctx context.Context, params SearchParams) (models.SearchResult, error) {
+	limit := params.Limit
+	if limit <= 0 {
+		limit = 20
+	}
+	limit = max(1, min(limit, MaxSearchLimit))
+	offset := max(0, min(params.Offset, MaxSearchOffset))
+
+	tq := strings.TrimSpace(params.TextQuery)
+	vq := strings.TrimSpace(params.VisualQuery)
+	aq := strings.TrimSpace(params.AudioQuery)
+
+	var textVecLit, visualVecLit, audioVecLit string
+	var warnings []string
+	addWarning := func(w string) {
+		if !slices.Contains(warnings, w) {
+			warnings = append(warnings, w)
+		}
+	}
+
+	wantsVector := tq != "" || vq != "" || aq != ""
+	if wantsVector {
+		if s.gpu == nil || !s.gpu.Available() {
+			addWarning("gpu_worker_unavailable")
+		} else {
+			if tq != "" {
+				vecs, err := s.gpu.EmbedText(ctx, []string{tq}, gpuclient.PriorityHigh)
+				if err != nil {
+					slog.Warn("text vector query degraded to FTS", "err", err)
+					addWarning("gpu_worker_unavailable")
+				} else if lit, err := db.FormatHalfvec(vecs[0], db.TextEmbeddingDim); err == nil {
+					textVecLit = lit
+				}
+			}
+			if vq != "" {
+				vecs, err := s.gpu.EmbedImageText(ctx, []string{vq}, gpuclient.PriorityHigh)
+				if err != nil {
+					slog.Warn("visual vector query unavailable", "err", err)
+					addWarning("gpu_worker_unavailable")
+				} else if lit, err := db.FormatHalfvec(vecs[0], db.VisualEmbeddingDim); err == nil {
+					visualVecLit = lit
+				}
+			}
+			if aq != "" {
+				vecs, err := s.gpu.EmbedAudioText(ctx, []string{aq}, gpuclient.PriorityHigh)
+				if err != nil {
+					slog.Warn("audio vector query unavailable", "err", err)
+					addWarning("gpu_worker_unavailable")
+				} else if lit, err := db.FormatHalfvec(vecs[0], db.AudioEmbeddingDim); err == nil {
+					audioVecLit = lit
+				}
+			}
+		}
+	}
+
+	sqlStr, sqlParams, activeChannels, err := BuildHybridSearchSQL(HybridSQLParams{
+		TextQuery:        tq,
+		TextVecLiteral:   textVecLit,
+		VisualVecLiteral: visualVecLit,
+		AudioVecLiteral:  audioVecLit,
+		Filters:          params.Filters,
+		Limit:            limit,
+		Offset:           offset,
+		RRFK:             s.rrfK,
+	})
+	if err != nil {
+		return models.SearchResult{}, err
+	}
+
+	tx, err := s.db.Pool().BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return models.SearchResult{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if slices.Contains(activeChannels, "text") || slices.Contains(activeChannels, "visual") || slices.Contains(activeChannels, "audio") {
+		enableHNSWIterativeScan(ctx, tx)
+	}
+
+	rows, err := tx.Query(ctx, sqlStr, sqlParams...)
+	if err != nil {
+		return models.SearchResult{}, err
+	}
+	hits := make([]models.SearchHit, 0)
+	total := 0
+	for rows.Next() {
+		hit, totalMatches, err := scanSearchHitRow(rows)
+		if err != nil {
+			rows.Close()
+			return models.SearchResult{}, err
+		}
+		total = totalMatches
+		hits = append(hits, hit)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return models.SearchResult{}, err
+	}
+
+	if len(hits) == 0 && offset > 0 {
+		countSQL, countParams, _, err := BuildHybridSearchSQL(HybridSQLParams{
+			TextQuery:        tq,
+			TextVecLiteral:   textVecLit,
+			VisualVecLiteral: visualVecLit,
+			AudioVecLiteral:  audioVecLit,
+			Filters:          params.Filters,
+			Limit:            1,
+			Offset:           0,
+			RRFK:             s.rrfK,
+		})
+		if err == nil {
+			cRows, cErr := tx.Query(ctx, countSQL, countParams...)
+			if cErr == nil {
+				if cRows.Next() {
+					_, totalMatches, scanErr := scanSearchHitRow(cRows)
+					if scanErr == nil {
+						total = totalMatches
+					}
+				}
+				cRows.Close()
+			}
+		}
+	}
+
+	return models.SearchResult{
+		Hits:           hits,
+		Total:          total,
+		Limit:          limit,
+		Offset:         offset,
+		ActiveChannels: activeChannels,
+		Warnings:       warnings,
+	}, nil
+}
+
+func (s *Service) resolveSeedTitle(ctx context.Context, tx pgx.Tx, appidOrTitle string) (*models.TitleSummary, error) {
+	cleaned := strings.TrimSpace(appidOrTitle)
+	if cleaned == "" {
+		return nil, nil
+	}
+	if seedID, err := strconv.ParseInt(cleaned, 10, 64); err == nil && seedID > 0 {
+		row := tx.QueryRow(ctx,
+			fmt.Sprintf("SELECT %s FROM titles t WHERE t.appid = $1", titleSummarySelectCols),
+			seedID,
+		)
+		summary, err := scanTitleSummary(row)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		return &summary, nil
+	}
+
+	likePat := EscapeLike(cleaned)
+	row := tx.QueryRow(ctx,
+		fmt.Sprintf(`
+			SELECT %s
+			FROM titles t
+			WHERE LOWER(t.name) = LOWER($1)
+			   OR LOWER(t.name_ko) = LOWER($1)
+			   OR t.name ILIKE $2 ESCAPE '\'
+			   OR t.name_ko ILIKE $2 ESCAPE '\'
+			ORDER BY (LOWER(t.name) = LOWER($1) OR LOWER(t.name_ko) = LOWER($1)) DESC,
+			         GREATEST(similarity(t.name, $1), similarity(t.name_ko, $1)) DESC,
+			         t.reviews_total DESC
+			LIMIT 1
+		`, titleSummarySelectCols),
+		cleaned, likePat,
+	)
+	summary, err := scanTitleSummary(row)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &summary, nil
+}
+
+func (s *Service) FindSimilarTitles(ctx context.Context, appidOrTitle string, channels []string, includeValveGraph bool, limit int) (*models.SimilarResult, error) {
+	clampedLimit := max(1, min(limit, MaxSearchLimit))
+	if limit <= 0 {
+		clampedLimit = 20
+	}
+
+	requested := make(map[string]bool)
+	for _, ch := range channels {
+		c := strings.ToLower(strings.TrimSpace(ch))
+		if c == "text" || c == "visual" || c == "audio" {
+			requested[c] = true
+		}
+	}
+
+	tx, err := s.db.Pool().BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	seed, err := s.resolveSeedTitle(ctx, tx, appidOrTitle)
+	if err != nil || seed == nil {
+		return nil, err
+	}
+
+	if len(requested) > 0 {
+		enableHNSWIterativeScan(ctx, tx)
+	}
+
+	rankedLists := make(map[string][]int64)
+	collectIDs := func(rows pgx.Rows, err error) ([]int64, error) {
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		var ids []int64
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				return nil, err
+			}
+			ids = append(ids, id)
+		}
+		return ids, rows.Err()
+	}
+
+	if requested["text"] {
+		rows, err := tx.Query(ctx,
+			`SELECT other.appid
+			 FROM title_embeddings_text other
+			 WHERE other.appid <> $1
+			   AND EXISTS (SELECT 1 FROM title_embeddings_text WHERE appid = $1)
+			 ORDER BY other.embedding <=> (SELECT embedding FROM title_embeddings_text WHERE appid = $1) ASC
+			 LIMIT $2`,
+			seed.AppID, ChannelCandidateLimit,
+		)
+		ids, err := collectIDs(rows, err)
+		if err != nil {
+			return nil, err
+		}
+		if len(ids) > 0 {
+			rankedLists["text"] = ids
+		}
+	}
+
+	if requested["visual"] {
+		perFrameLimit := max(50, ChannelCandidateLimit/2)
+		rows, err := tx.Query(ctx,
+			`WITH seed_frames AS (
+				SELECT embedding
+				FROM title_embeddings_visual
+				WHERE appid = $1
+				ORDER BY id ASC
+				LIMIT 4
+			),
+			matches AS (
+				SELECT m.appid, m.dist
+				FROM seed_frames sf
+				CROSS JOIN LATERAL (
+					SELECT other.appid, (other.embedding <=> sf.embedding) AS dist
+					FROM title_embeddings_visual other
+					WHERE other.appid <> $1
+					ORDER BY other.embedding <=> sf.embedding ASC
+					LIMIT $2
+				) m
+			)
+			SELECT appid
+			FROM matches
+			GROUP BY appid
+			ORDER BY MIN(dist) ASC, appid ASC
+			LIMIT $3`,
+			seed.AppID, perFrameLimit, ChannelCandidateLimit,
+		)
+		ids, err := collectIDs(rows, err)
+		if err != nil {
+			return nil, err
+		}
+		if len(ids) > 0 {
+			rankedLists["visual"] = ids
+		}
+	}
+
+	if requested["audio"] {
+		rows, err := tx.Query(ctx,
+			`SELECT other.appid
+			 FROM title_embeddings_audio other
+			 WHERE other.appid <> $1
+			   AND EXISTS (SELECT 1 FROM title_embeddings_audio WHERE appid = $1)
+			 ORDER BY other.embedding <=> (SELECT embedding FROM title_embeddings_audio WHERE appid = $1) ASC
+			 LIMIT $2`,
+			seed.AppID, ChannelCandidateLimit,
+		)
+		ids, err := collectIDs(rows, err)
+		if err != nil {
+			return nil, err
+		}
+		if len(ids) > 0 {
+			rankedLists["audio"] = ids
+		}
+	}
+
+	if includeValveGraph {
+		rows, err := tx.Query(ctx,
+			`SELECT st.similar_appid
+			 FROM similar_titles st
+			 JOIN titles t ON t.appid = st.similar_appid
+			 WHERE st.appid = $1 AND st.similar_appid <> $1
+			 ORDER BY st.rank ASC
+			 LIMIT $2`,
+			seed.AppID, ChannelCandidateLimit,
+		)
+		ids, err := collectIDs(rows, err)
+		if err != nil {
+			return nil, err
+		}
+		if len(ids) > 0 {
+			rankedLists["valve_graph"] = ids
+		}
+	}
+
+	activeChannels := make([]string, 0, len(rankedLists))
+	for ch := range rankedLists {
+		activeChannels = append(activeChannels, ch)
+	}
+	sort.Strings(activeChannels)
+
+	fused, err := ReciprocalRankFusion(rankedLists, s.rrfK, nil)
+	if err != nil {
+		return nil, err
+	}
+	if len(fused) > clampedLimit {
+		fused = fused[:clampedLimit]
+	}
+	if len(fused) == 0 {
+		return &models.SimilarResult{
+			SeedTitle:      *seed,
+			Hits:           []models.SearchHit{},
+			ActiveChannels: activeChannels,
+		}, nil
+	}
+
+	topIDs := make([]int64, len(fused))
+	for i, item := range fused {
+		topIDs[i] = item.AppID
+	}
+
+	rows, err := tx.Query(ctx,
+		fmt.Sprintf("SELECT %s FROM titles t WHERE t.appid = ANY($1)", titleSummarySelectCols),
+		topIDs,
+	)
+	if err != nil {
+		return nil, err
+	}
+	byID := make(map[int64]models.TitleSummary, len(topIDs))
+	for rows.Next() {
+		summary, err := scanTitleSummary(rows)
+		if err != nil {
+			rows.Close()
+			return nil, err
+		}
+		byID[summary.AppID] = summary
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	hits := make([]models.SearchHit, 0, len(fused))
+	for _, item := range fused {
+		if title, ok := byID[item.AppID]; ok {
+			hits = append(hits, models.SearchHit{
+				Title:        title,
+				RRFScore:     item.RRFScore,
+				ChannelRanks: item.ChannelRanks,
+			})
+		}
+	}
+
+	return &models.SimilarResult{
+		SeedTitle:      *seed,
+		Hits:           hits,
+		ActiveChannels: activeChannels,
+	}, nil
+}
+
+func (s *Service) GetTitleDetails(ctx context.Context, appid int64) (*models.TitleDetails, error) {
+	tx, err := s.db.Pool().BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var summary models.TitleSummary
+	var relDate *time.Time
+	var devsRaw, pubsRaw, genresRaw, catsRaw, deckRaw, ssRaw, gifsRaw []byte
+	var tagNames []string
+	var aboutTheGame, supportedLangs, microURL, hlsURL string
+	var lastMod, updatedAt *time.Time
+
+	err = tx.QueryRow(ctx,
+		fmt.Sprintf(`SELECT %s,
+			t.about_the_game, t.categories, t.supported_languages, t.deck_details_json,
+			t.screenshots_json, t.inline_gifs_json, t.microtrailer_url, t.trailer_hls_url,
+			t.last_modified_steam, t.updated_at
+		FROM titles t
+		WHERE t.appid = $1`, titleSummarySelectCols),
+		appid,
+	).Scan(
+		&summary.AppID, &summary.Name, &summary.NameKO, &summary.ShortDescription, &summary.ShortDescriptionKO,
+		&relDate, &summary.IsEarlyAccess, &summary.IsComingSoon, &summary.IsFree,
+		&summary.PriceCents, &summary.Currency, &devsRaw, &pubsRaw, &genresRaw,
+		&summary.HasKoreanUI, &summary.HasKoreanSubtitles, &summary.HasKoreanAudio,
+		&summary.MetacriticScore, &summary.ReviewScoreDesc, &summary.ReviewsTotal, &summary.ReviewsPositive,
+		&summary.ReviewPositivePct, &summary.MedianPlaytimeMinutes, &summary.DeckCategory, &summary.HeaderImageURL,
+		&summary.HasDemo, &summary.HasOST, &tagNames,
+		&aboutTheGame, &catsRaw, &supportedLangs, &deckRaw,
+		&ssRaw, &gifsRaw, &microURL, &hlsURL,
+		&lastMod, &updatedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	if relDate != nil {
+		summary.ReleaseDate = &models.DateOnly{Time: relDate.UTC()}
+	}
+	summary.Developers = parseStringSliceJSON(devsRaw)
+	summary.Publishers = parseStringSliceJSON(pubsRaw)
+	summary.Genres = parseStringSliceJSON(genresRaw)
+	summary.Tags = clampTags(tagNames)
+
+	details := &models.TitleDetails{
+		Title:              summary,
+		AboutTheGame:       aboutTheGame,
+		Categories:         parseStringSliceJSON(catsRaw),
+		SupportedLanguages: supportedLangs,
+		DeckDetails:        parseObjectJSON(deckRaw),
+		Screenshots:        parseStringSliceJSON(ssRaw),
+		InlineGIFs:         parseStringSliceJSON(gifsRaw),
+		MicrotrailerURL:    microURL,
+		TrailerHLSURL:      hlsURL,
+		RelatedApps:        []models.RelatedApp{},
+		Tags:               []models.TagInfo{},
+		ReviewsEN:          []models.ReviewItem{},
+		ReviewsKO:          []models.ReviewItem{},
+		ReviewsNegative:    []models.ReviewItem{},
+		Achievements:       models.AchievementSummary{Items: []models.AchievementItem{}},
+		PatchNotes:         []models.PatchNoteItem{},
+		SimilarAppIDs:      []int64{},
+		LastModifiedSteam:  lastMod,
+		UpdatedAt:          updatedAt,
+	}
+
+	// Related apps
+	if rows, err := tx.Query(ctx, "SELECT appid, parent_appid, app_type, name FROM related_apps WHERE parent_appid = $1 ORDER BY app_type, appid", appid); err == nil {
+		for rows.Next() {
+			var r models.RelatedApp
+			if err := rows.Scan(&r.AppID, &r.ParentAppID, &r.AppType, &r.Name); err == nil {
+				details.RelatedApps = append(details.RelatedApps, r)
+			}
+		}
+		rows.Close()
+	}
+
+	// Tags
+	if rows, err := tx.Query(ctx,
+		`SELECT tg.tag_id, tg.name_en, tg.name_ko, tt.weight
+		 FROM title_tags tt JOIN tags tg ON tg.tag_id = tt.tag_id
+		 WHERE tt.appid = $1 ORDER BY tt.weight DESC, tg.tag_id ASC`, appid); err == nil {
+		for rows.Next() {
+			var ti models.TagInfo
+			if err := rows.Scan(&ti.TagID, &ti.NameEN, &ti.NameKO, &ti.Weight); err == nil {
+				details.Tags = append(details.Tags, ti)
+			}
+		}
+		rows.Close()
+	}
+
+	// Reviews EN, KO, Negative
+	scanReviews := func(query string) []models.ReviewItem {
+		out := []models.ReviewItem{}
+		rows, err := tx.Query(ctx, query, appid)
+		if err != nil {
+			return out
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var r models.ReviewItem
+			if err := rows.Scan(&r.RecommendationID, &r.AppID, &r.Language, &r.VotedUp, &r.ReviewText,
+				&r.VotesUp, &r.PlaytimeForeverMin, &r.PlaytimeAtReviewMin, &r.WrittenDuringEarlyAccess, &r.SteamDeck, &r.CreatedAt); err == nil {
+				out = append(out, r)
+			}
+		}
+		return out
+	}
+	details.ReviewsEN = scanReviews(`SELECT recommendation_id, appid, language, voted_up, review_text, votes_up, playtime_forever_min, playtime_at_review_min, written_during_early_access, steam_deck, created_at FROM reviews WHERE appid = $1 AND language = 'english' ORDER BY votes_up DESC, created_at DESC NULLS LAST LIMIT 10`)
+	details.ReviewsKO = scanReviews(`SELECT recommendation_id, appid, language, voted_up, review_text, votes_up, playtime_forever_min, playtime_at_review_min, written_during_early_access, steam_deck, created_at FROM reviews WHERE appid = $1 AND language = 'koreana' ORDER BY votes_up DESC, created_at DESC NULLS LAST LIMIT 10`)
+	details.ReviewsNegative = scanReviews(`SELECT recommendation_id, appid, language, voted_up, review_text, votes_up, playtime_forever_min, playtime_at_review_min, written_during_early_access, steam_deck, created_at FROM reviews WHERE appid = $1 AND voted_up = FALSE ORDER BY votes_up DESC, created_at DESC NULLS LAST LIMIT 10`)
+
+	// Achievements
+	if rows, err := tx.Query(ctx, `SELECT api_name, display_name, description, global_percent FROM achievements WHERE appid = $1 ORDER BY global_percent DESC NULLS LAST, api_name ASC LIMIT 50`, appid); err == nil {
+		for rows.Next() {
+			var a models.AchievementItem
+			if err := rows.Scan(&a.APIName, &a.DisplayName, &a.Description, &a.GlobalPercent); err == nil {
+				details.Achievements.Items = append(details.Achievements.Items, a)
+			}
+		}
+		rows.Close()
+	}
+	var avgPct, minPct *float64
+	if err := tx.QueryRow(ctx, `SELECT COUNT(*), AVG(global_percent), MIN(global_percent) FROM achievements WHERE appid = $1`, appid).Scan(&details.Achievements.TotalCount, &avgPct, &minPct); err == nil {
+		if avgPct != nil {
+			v := math.Round(*avgPct*100) / 100
+			details.Achievements.AvgGlobalPercent = &v
+		}
+		if minPct != nil {
+			v := math.Round(*minPct*100) / 100
+			details.Achievements.RarestGlobalPercent = &v
+		}
+	}
+
+	// Patch notes
+	if rows, err := tx.Query(ctx, `SELECT gid, title, contents_snippet, published_at FROM patch_notes WHERE appid = $1 ORDER BY published_at DESC NULLS LAST LIMIT 10`, appid); err == nil {
+		for rows.Next() {
+			var p models.PatchNoteItem
+			if err := rows.Scan(&p.GID, &p.Title, &p.ContentsSnippet, &p.PublishedAt); err == nil {
+				details.PatchNotes = append(details.PatchNotes, p)
+			}
+		}
+		rows.Close()
+	}
+
+	// Similar appids
+	if rows, err := tx.Query(ctx, `SELECT similar_appid FROM similar_titles WHERE appid = $1 ORDER BY rank ASC LIMIT 20`, appid); err == nil {
+		for rows.Next() {
+			var simID int64
+			if err := rows.Scan(&simID); err == nil {
+				details.SimilarAppIDs = append(details.SimilarAppIDs, simID)
+			}
+		}
+		rows.Close()
+	}
+
+	return details, nil
+}
+
+// IsRenderableImageURL excludes video formats (.mp4, .webm) that cannot be decoded as static/GIF images.
+func IsRenderableImageURL(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return false
+	}
+	ext := strings.ToLower(path.Ext(u.Path))
+	return ext != ".mp4" && ext != ".webm"
+}
+
+func (s *Service) GetTitleVisualURLs(ctx context.Context, appid int64, maxImages int) ([]models.VisualAsset, error) {
+	clamped := max(1, min(maxImages, 20))
+	var headerURL string
+	var ssRaw, gifRaw []byte
+	err := s.db.Pool().QueryRow(ctx,
+		`SELECT header_image_url, screenshots_json, inline_gifs_json FROM titles WHERE appid = $1`,
+		appid,
+	).Scan(&headerURL, &ssRaw, &gifRaw)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	assets := make([]models.VisualAsset, 0, clamped)
+	seen := make(map[string]struct{}, clamped)
+	add := func(kind, raw string) {
+		if len(assets) >= clamped || raw == "" {
+			return
+		}
+		safe := media.NormalizeSteamMediaURL(raw)
+		if safe == "" || !IsRenderableImageURL(safe) {
+			return
+		}
+		if _, dup := seen[safe]; dup {
+			return
+		}
+		seen[safe] = struct{}{}
+		assets = append(assets, models.VisualAsset{Kind: kind, URL: safe})
+	}
+
+	for _, g := range parseStringSliceJSON(gifRaw) {
+		add("gif", g)
+	}
+	for _, ss := range parseStringSliceJSON(ssRaw) {
+		add("screenshot", ss)
+	}
+	add("header", headerURL)
+	return assets, nil
+}
+
+func (s *Service) GetCatalogStats(ctx context.Context, crawlerStatus models.CrawlerStatus, embedderStatus models.EmbedderStatus) (models.CatalogStats, error) {
+	rt, err := s.db.GetRuntimeSettings(ctx)
+	if err != nil {
+		return models.CatalogStats{}, err
+	}
+
+	var st models.CatalogStats
+	err = s.db.Pool().QueryRow(ctx, `
+		SELECT
+			(SELECT COUNT(*) FROM titles),
+			(SELECT COUNT(*) FROM crawl_state WHERE basic_synced_at IS NOT NULL),
+			(SELECT COUNT(*) FROM crawl_state WHERE details_synced_at IS NOT NULL),
+			(SELECT COUNT(*) FROM crawl_state WHERE reviews_synced_at IS NOT NULL),
+			(SELECT COUNT(*) FROM crawl_state WHERE extras_synced_at IS NOT NULL),
+			(SELECT COUNT(*) FROM crawl_state WHERE consecutive_errors > 0),
+			(SELECT COUNT(*) FROM related_apps),
+			(SELECT COUNT(*) FROM tags),
+			(SELECT COUNT(*) FROM reviews),
+			(SELECT COUNT(*) FROM achievements),
+			(SELECT COUNT(*) FROM patch_notes),
+			(SELECT COUNT(*) FROM similar_titles),
+			(SELECT COUNT(*) FROM title_embeddings_text),
+			(SELECT COUNT(DISTINCT appid) FROM title_embeddings_visual),
+			(SELECT COUNT(*) FROM title_embeddings_visual),
+			(SELECT COUNT(*) FROM title_embeddings_audio)
+	`).Scan(
+		&st.TotalTitles, &st.BasicSynced, &st.DetailsSynced, &st.ReviewsSynced, &st.ExtrasSynced,
+		&st.ErrorTitles, &st.RelatedAppsCount, &st.TagsCount, &st.ReviewsCount, &st.AchievementsCount,
+		&st.PatchNotesCount, &st.SimilarTitlesCount, &st.TextEmbedded, &st.VisualEmbeddedTitles,
+		&st.VisualEmbeddedFrames, &st.AudioEmbedded,
+	)
+	if err != nil {
+		return models.CatalogStats{}, err
+	}
+
+	var dbLast429 *time.Time
+	if raw, ok, _ := s.db.GetMetadata(ctx, "last_429_at"); ok && raw != "" {
+		if parsed, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+			dbLast429 = &parsed
+		}
+	}
+	dbTotal429 := 0
+	if raw, ok, _ := s.db.GetMetadata(ctx, "total_429_count"); ok && raw != "" {
+		if parsed, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && parsed > 0 {
+			dbTotal429 = parsed
+		}
+	}
+
+	st.RuntimeSettings = rt
+	st.Crawler = crawlerStatus
+	st.Embedder = embedderStatus
+	if crawlerStatus.Last429At != nil {
+		st.Last429At = crawlerStatus.Last429At
+	} else {
+		st.Last429At = dbLast429
+	}
+	st.Total429Count = max(crawlerStatus.Total429Count, dbTotal429)
+	return st, nil
+}
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanTitleSummary(row rowScanner) (models.TitleSummary, error) {
+	var t models.TitleSummary
+	var relDate *time.Time
+	var devsRaw, pubsRaw, genresRaw []byte
+	var tagNames []string
+	err := row.Scan(
+		&t.AppID, &t.Name, &t.NameKO, &t.ShortDescription, &t.ShortDescriptionKO,
+		&relDate, &t.IsEarlyAccess, &t.IsComingSoon, &t.IsFree,
+		&t.PriceCents, &t.Currency, &devsRaw, &pubsRaw, &genresRaw,
+		&t.HasKoreanUI, &t.HasKoreanSubtitles, &t.HasKoreanAudio,
+		&t.MetacriticScore, &t.ReviewScoreDesc, &t.ReviewsTotal, &t.ReviewsPositive,
+		&t.ReviewPositivePct, &t.MedianPlaytimeMinutes, &t.DeckCategory, &t.HeaderImageURL,
+		&t.HasDemo, &t.HasOST, &tagNames,
+	)
+	if err != nil {
+		return models.TitleSummary{}, err
+	}
+	if relDate != nil {
+		t.ReleaseDate = &models.DateOnly{Time: relDate.UTC()}
+	}
+	t.Developers = parseStringSliceJSON(devsRaw)
+	t.Publishers = parseStringSliceJSON(pubsRaw)
+	t.Genres = parseStringSliceJSON(genresRaw)
+	t.Tags = clampTags(tagNames)
+	return t, nil
+}
+
+func scanSearchHitRow(row rowScanner) (models.SearchHit, int, error) {
+	var t models.TitleSummary
+	var relDate *time.Time
+	var devsRaw, pubsRaw, genresRaw []byte
+	var tagNames []string
+	var rrfScore float64
+	var ranksRaw []byte
+	var totalMatches int
+
+	err := row.Scan(
+		&t.AppID, &t.Name, &t.NameKO, &t.ShortDescription, &t.ShortDescriptionKO,
+		&relDate, &t.IsEarlyAccess, &t.IsComingSoon, &t.IsFree,
+		&t.PriceCents, &t.Currency, &devsRaw, &pubsRaw, &genresRaw,
+		&t.HasKoreanUI, &t.HasKoreanSubtitles, &t.HasKoreanAudio,
+		&t.MetacriticScore, &t.ReviewScoreDesc, &t.ReviewsTotal, &t.ReviewsPositive,
+		&t.ReviewPositivePct, &t.MedianPlaytimeMinutes, &t.DeckCategory, &t.HeaderImageURL,
+		&t.HasDemo, &t.HasOST, &tagNames,
+		&rrfScore, &ranksRaw, &totalMatches,
+	)
+	if err != nil {
+		return models.SearchHit{}, 0, err
+	}
+	if relDate != nil {
+		t.ReleaseDate = &models.DateOnly{Time: relDate.UTC()}
+	}
+	t.Developers = parseStringSliceJSON(devsRaw)
+	t.Publishers = parseStringSliceJSON(pubsRaw)
+	t.Genres = parseStringSliceJSON(genresRaw)
+	t.Tags = clampTags(tagNames)
+
+	ranks := map[string]int{}
+	_ = json.Unmarshal(ranksRaw, &ranks)
+	if ranks == nil {
+		ranks = map[string]int{}
+	}
+
+	return models.SearchHit{
+		Title:        t,
+		RRFScore:     rrfScore,
+		ChannelRanks: ranks,
+	}, totalMatches, nil
+}
+
+func parseStringSliceJSON(raw []byte) []string {
+	var out []string
+	if len(raw) > 0 {
+		_ = json.Unmarshal(raw, &out)
+	}
+	if out == nil {
+		return []string{}
+	}
+	return out
+}
+
+func parseObjectJSON(raw []byte) map[string]any {
+	var out map[string]any
+	if len(raw) > 0 {
+		_ = json.Unmarshal(raw, &out)
+	}
+	if out == nil {
+		return map[string]any{}
+	}
+	return out
+}
+
+func clampTags(tags []string) []string {
+	if tags == nil {
+		return []string{}
+	}
+	if len(tags) > 15 {
+		return tags[:15]
+	}
+	return tags
+}

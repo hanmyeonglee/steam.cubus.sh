@@ -1,0 +1,12 @@
+.git/
+.gitignore
+.env
+.env.*
+!.env.example
+.venv/
+docs/
+README.md
+GLOSSARY.md
+docker-compose.yml
+compose.service.yml
+*_test.go
