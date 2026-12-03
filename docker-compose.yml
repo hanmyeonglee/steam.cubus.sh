@@ -1,0 +1,32 @@
+services:
+  postgres:
+    image: pgvector/pgvector:0.8.7-pg18-bookworm
+    environment:
+      POSTGRES_USER: steam
+      POSTGRES_DB: steam
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-steam-local-dev}
+      POSTGRES_INITDB_ARGS: "--locale-provider=builtin --locale=C.UTF-8 --encoding=UTF8"
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-p", "5432", "-U", "steam", "-d", "steam"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+    volumes:
+      - steam-pgdata:/var/lib/postgresql
+
+  steam:
+    extends:
+      file: compose.service.yml
+      service: steam
+    environment:
+      DATABASE_URL: postgresql://steam:${POSTGRES_PASSWORD:-steam-local-dev}@postgres:5432/steam?sslmode=disable
+      GPU_WORKER_URL: ${GPU_WORKER_URL:-}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8000:8000"
+
+volumes:
+  steam-pgdata:

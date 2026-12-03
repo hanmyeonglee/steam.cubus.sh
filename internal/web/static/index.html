@@ -1,0 +1,225 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>steam.cubus.sh — Steam Multimodal Discovery</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <div class="brand-block">
+        <a class="brand-title" href="/">steam.cubus.sh</a>
+        <span class="brand-subtitle">3-Channel Multimodal Steam Discovery · 숨은 명작 &amp; 분위기 탐색</span>
+      </div>
+      <div class="header-actions">
+        <span id="status-badge" class="status-pill status-idle">카탈로그 동기화 확인 중...</span>
+        <button id="refresh-stats-btn" type="button" class="btn btn-ghost btn-sm">통계 새로고침</button>
+      </div>
+    </div>
+
+    <section class="indexing-strip" aria-label="Catalog indexing progress">
+      <div class="container indexing-grid">
+        <div class="progress-item">
+          <div class="progress-head">
+            <span>상세 수집 (Details)</span>
+            <span id="stat-details-text" class="mono">0 / 0</span>
+          </div>
+          <progress id="stat-details-bar" class="progress-bar" value="0" max="100"></progress>
+        </div>
+        <div class="progress-item">
+          <div class="progress-head">
+            <span>텍스트 임베딩 (Text)</span>
+            <span id="stat-text-text" class="mono">0 / 0</span>
+          </div>
+          <progress id="stat-text-bar" class="progress-bar" value="0" max="100"></progress>
+        </div>
+        <div class="progress-item">
+          <div class="progress-head">
+            <span>비주얼 임베딩 (Visual)</span>
+            <span id="stat-visual-text" class="mono">0 / 0</span>
+          </div>
+          <progress id="stat-visual-bar" class="progress-bar" value="0" max="100"></progress>
+        </div>
+        <div class="progress-item">
+          <div class="progress-head">
+            <span>오디오 임베딩 (Audio)</span>
+            <span id="stat-audio-text" class="mono">0 / 0</span>
+          </div>
+          <progress id="stat-audio-bar" class="progress-bar" value="0" max="100"></progress>
+        </div>
+      </div>
+    </section>
+  </header>
+
+  <main class="container main-layout">
+    <section class="search-panel" aria-label="Search and filters">
+      <form id="search-form" class="search-form">
+        <div class="search-bar-row">
+          <label class="sr-only" for="text-query">자연어 게임 검색</label>
+          <input
+            id="text-query"
+            name="text_query"
+            type="search"
+            class="search-input"
+            maxlength="500"
+            placeholder="자연어로 검색하세요 — 예: 비 오는 밤 우울한 분위기의 2D 픽셀아트 탐험 / cozy crafting roguelike"
+            autocomplete="off"
+          >
+          <button id="toggle-multimodal-btn" type="button" class="btn btn-secondary" aria-expanded="false" aria-controls="multimodal-panel">
+            Visual / Audio 채널
+          </button>
+          <button id="search-submit-btn" type="submit" class="btn btn-primary">검색</button>
+        </div>
+
+        <div id="multimodal-panel" class="multimodal-panel is-hidden">
+          <div class="field-group">
+            <label for="visual-query" class="field-label">Visual 채널 (SigLIP 2 아트 스타일 / 화면 분위기)</label>
+            <input
+              id="visual-query"
+              name="visual_query"
+              type="text"
+              class="text-input"
+              maxlength="500"
+              placeholder="예: hand-drawn watercolor gothic dungeon, neon cyberpunk rain"
+            >
+          </div>
+          <div class="field-group">
+            <label for="audio-query" class="field-label">Audio 채널 (CLAP 음악 / 사운드 분위기)</label>
+            <input
+              id="audio-query"
+              name="audio_query"
+              type="text"
+              class="text-input"
+              maxlength="500"
+              placeholder="예: melancholic piano acoustic soundtrack, synthwave electronic boss battle"
+            >
+          </div>
+        </div>
+
+        <div class="filters-box">
+          <div class="filters-header">
+            <span class="filters-title">필터 &amp; 숨은 명작 조건 (Filters)</span>
+            <div class="filters-header-actions">
+              <button id="hidden-gem-preset-btn" type="button" class="btn btn-ghost btn-xs">숨은 명작 프리셋 (리뷰 20~1500, 85%+)</button>
+              <button id="reset-filters-btn" type="button" class="btn btn-ghost btn-xs">필터 초기화</button>
+            </div>
+          </div>
+
+          <div class="toggle-grid">
+            <label class="check-pill">
+              <input id="filter-korean-sub" type="checkbox">
+              <span>한국어 자막</span>
+            </label>
+            <label class="check-pill">
+              <input id="filter-korean-audio" type="checkbox">
+              <span>한국어 음성</span>
+            </label>
+            <label class="check-pill">
+              <input id="filter-is-free" type="checkbox">
+              <span>무료 게임만</span>
+            </label>
+            <label class="check-pill">
+              <input id="filter-deck-verified" type="checkbox">
+              <span>Steam Deck 완벽 호환</span>
+            </label>
+            <label class="check-pill">
+              <input id="filter-has-demo" type="checkbox">
+              <span>체험판(Demo) 있음</span>
+            </label>
+            <label class="check-pill">
+              <input id="filter-has-ost" type="checkbox">
+              <span>OST 있음</span>
+            </label>
+            <label class="check-pill">
+              <input id="filter-exclude-ea" type="checkbox">
+              <span>얼리 액세스 제외</span>
+            </label>
+            <label class="check-pill">
+              <input id="filter-exclude-soon" type="checkbox">
+              <span>출시 예정 제외</span>
+            </label>
+          </div>
+
+          <div class="numeric-filters-grid">
+            <div class="field-group">
+              <label for="filter-tags" class="field-label">태그 (쉼표 구분 / Tags)</label>
+              <input id="filter-tags" type="text" class="text-input" placeholder="Roguelike, Metroidvania, 인디">
+            </div>
+            <div class="field-group">
+              <label for="filter-max-price" class="field-label">최대 가격 ($ USD)</label>
+              <input id="filter-max-price" type="number" class="text-input" min="0" step="0.5" placeholder="예: 20">
+            </div>
+            <div class="field-group">
+              <label for="filter-min-positive" class="field-label">최소 긍정 비율 (%)</label>
+              <input id="filter-min-positive" type="number" class="text-input" min="0" max="100" step="1" placeholder="예: 85">
+            </div>
+            <div class="field-group">
+              <label for="filter-min-playtime" class="field-label">최소 플레이타임 (시간)</label>
+              <input id="filter-min-playtime" type="number" class="text-input" min="0" step="0.5" placeholder="예: 2">
+            </div>
+            <div class="field-group">
+              <label for="filter-max-playtime" class="field-label">최대 플레이타임 (시간)</label>
+              <input id="filter-max-playtime" type="number" class="text-input" min="0" step="0.5" placeholder="예: 25">
+            </div>
+            <div class="field-group">
+              <label for="filter-min-reviews" class="field-label">최소 리뷰 수</label>
+              <input id="filter-min-reviews" type="number" class="text-input" min="0" step="10" placeholder="예: 20">
+            </div>
+            <div class="field-group">
+              <label for="filter-max-reviews" class="field-label">최대 리뷰 수 (숨은 명작)</label>
+              <input id="filter-max-reviews" type="number" class="text-input" min="0" step="10" placeholder="예: 1500">
+            </div>
+          </div>
+        </div>
+      </form>
+    </section>
+
+    <section id="similar-banner" class="similar-banner is-hidden" aria-live="polite">
+      <div class="similar-banner-text">
+        <span class="badge badge-accent">유사 게임 탐색</span>
+        <span id="similar-seed-label"></span>
+      </div>
+      <button id="exit-similar-btn" type="button" class="btn btn-secondary btn-sm">검색 결과로 돌아가기</button>
+    </section>
+
+    <section class="results-meta" aria-live="polite">
+      <div class="results-meta-left">
+        <span id="results-summary" class="results-summary">검색어를 입력하거나 필터를 선택해 탐색을 시작하세요.</span>
+        <div id="active-channels" class="channel-pills"></div>
+      </div>
+      <div class="pagination-controls">
+        <button id="prev-page-btn" type="button" class="btn btn-ghost btn-sm" disabled>이전</button>
+        <span id="page-indicator" class="mono page-indicator">1 / 1</span>
+        <button id="next-page-btn" type="button" class="btn btn-ghost btn-sm" disabled>다음</button>
+      </div>
+    </section>
+
+    <div id="error-banner" class="error-banner is-hidden" role="alert"></div>
+    <section id="results-grid" class="results-grid" aria-label="Search results"></section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <span>steam.cubus.sh · 100% Local 3-Channel Multimodal Index (BGE-M3 · SigLIP 2 · CLAP)</span>
+      <span id="footer-stats-summary" class="mono"></span>
+    </div>
+  </footer>
+
+  <dialog id="detail-dialog" class="detail-dialog" aria-labelledby="detail-title">
+    <div class="modal-shell">
+      <div class="modal-header">
+        <div>
+          <h2 id="detail-title" class="modal-title">Title Details</h2>
+          <p id="detail-subtitle" class="modal-subtitle"></p>
+        </div>
+        <button id="close-modal-btn" type="button" class="btn btn-ghost btn-sm" aria-label="닫기">닫기 ✕</button>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+    </div>
+  </dialog>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>
