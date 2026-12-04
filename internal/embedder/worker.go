@@ -209,6 +209,7 @@ type Worker struct {
 	mu                sync.RWMutex
 	running           bool
 	activeChannel     *string
+	stickyChannel     string
 	gpuStatus         string
 	lastError         string
 	lastCycleAt       *time.Time
@@ -387,15 +388,46 @@ func (w *Worker) RunOnce(ctx context.Context) (int, error) {
 		return 0, gpuclient.ErrGPUWorkerUnavailable
 	}
 
-	if n, err := w.processTextBatch(ctx); err != nil || n > 0 {
-		return n, err
+	// Stick to the currently active channel until its queue drains so that
+	// concurrent crawler completions (1 game every few seconds) do not cause
+	// Text <-> Visual <-> Audio model-swap ping-pong on gpu-worker.
+	order := []string{"text", "visual", "audio"}
+	w.mu.RLock()
+	sticky := w.stickyChannel
+	w.mu.RUnlock()
+	switch sticky {
+	case "visual":
+		order = []string{"visual", "audio", "text"}
+	case "audio":
+		order = []string{"audio", "text", "visual"}
 	}
-	if n, err := w.processVisualBatch(ctx); err != nil || n > 0 {
-		return n, err
+
+	for _, ch := range order {
+		var (
+			n   int
+			err error
+		)
+		switch ch {
+		case "text":
+			n, err = w.processTextBatch(ctx)
+		case "visual":
+			n, err = w.processVisualBatch(ctx)
+		case "audio":
+			n, err = w.processAudioBatch(ctx)
+		}
+		if err != nil {
+			return n, err
+		}
+		if n > 0 {
+			w.mu.Lock()
+			w.stickyChannel = ch
+			w.mu.Unlock()
+			return n, nil
+		}
 	}
-	if n, err := w.processAudioBatch(ctx); err != nil || n > 0 {
-		return n, err
-	}
+	w.mu.Lock()
+	w.stickyChannel = ""
+	w.mu.Unlock()
 	w.setActiveChannel("")
 	return 0, nil
 }
