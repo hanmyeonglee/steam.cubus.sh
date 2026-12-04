@@ -2,13 +2,19 @@ package web
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
 
+	"steam.cubus.sh/internal/auth"
+	"steam.cubus.sh/internal/mcp"
 	"steam.cubus.sh/internal/models"
 	"steam.cubus.sh/internal/search"
 )
@@ -152,5 +158,360 @@ func TestBoundedRateLimiterAndProxyIP(t *testing.T) {
 	reqDirect.Header.Set("X-Forwarded-For", "1.2.3.4")
 	if ip := ExtractClientIP(reqDirect, true); ip != "203.0.113.10" {
 		t.Fatalf("untrusted peer must ignore XFF, got %q", ip)
+	}
+}
+
+var csrfInputPattern = regexp.MustCompile(`name="csrf_token"\s+value="([^"]+)"`)
+
+func extractHiddenCSRF(t *testing.T, html string) string {
+	t.Helper()
+	m := csrfInputPattern.FindStringSubmatch(html)
+	if len(m) < 2 || m[1] == "" {
+		t.Fatalf("failed to extract csrf_token from HTML:\n%s", html)
+	}
+	return m[1]
+}
+
+func TestEndToEndAuthOAuth21MCPAndRevocation(t *testing.T) {
+	ctx := context.Background()
+	const baseURL = "https://steam.cubus.sh"
+
+	st := auth.NewMemoryStore()
+	oauthSrv := auth.NewOAuthServer(st, baseURL)
+	sessMgr := auth.NewSessionManager(st, true)
+	hasher := auth.NewPasswordHasher(2)
+
+	mcpHandler, err := mcp.NewHandler(mcp.Deps{
+		SearchEngine:        fakeEngine{},
+		OAuthVerifier:       oauthSrv.VerifyAccessToken,
+		ResourceMetadataURL: oauthSrv.ResourceMetadataURL(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	h := NewHandler(Deps{
+		DB:                fakePinger{ok: true},
+		SearchEngine:      fakeEngine{},
+		MCPHandler:        mcpHandler,
+		AuthStore:         st,
+		OAuthServer:       oauthSrv,
+		SessionManager:    sessMgr,
+		PasswordHasher:    hasher,
+		PublicBaseURL:     baseURL,
+		TrustProxyHeaders: true,
+	})
+
+	// 1. Discovery endpoints + CORS preflight on /mcp.
+	for _, path := range []string{
+		"/.well-known/oauth-protected-resource",
+		"/.well-known/oauth-protected-resource/mcp",
+		"/.well-known/oauth-authorization-server",
+	} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusOK || rec.Header().Get("Access-Control-Allow-Origin") != "*" {
+			t.Fatalf("GET %s unexpected: %d ACAO=%q body=%s", path, rec.Code, rec.Header().Get("Access-Control-Allow-Origin"), rec.Body.String())
+		}
+	}
+	optRec := httptest.NewRecorder()
+	h.ServeHTTP(optRec, httptest.NewRequest(http.MethodOptions, "/mcp", nil))
+	if optRec.Code != http.StatusNoContent || !strings.Contains(optRec.Header().Get("Access-Control-Expose-Headers"), "WWW-Authenticate") {
+		t.Fatalf("OPTIONS /mcp unexpected: %d %+v", optRec.Code, optRec.Header())
+	}
+
+	// 2. Signup creates pending user; CSRF is strictly enforced.
+	getSignup := httptest.NewRecorder()
+	h.ServeHTTP(getSignup, httptest.NewRequest(http.MethodGet, "/signup", nil))
+	if getSignup.Code != http.StatusOK || getSignup.Header().Get("Content-Security-Policy") != AuthShellCSP {
+		t.Fatalf("GET /signup unexpected: %d CSP=%q", getSignup.Code, getSignup.Header().Get("Content-Security-Policy"))
+	}
+	csrfCookie := getSignup.Result().Cookies()[0]
+	if !csrfCookie.HttpOnly || !csrfCookie.Secure || csrfCookie.Name != "__Host-steam_csrf" {
+		t.Fatalf("unexpected pre-login CSRF cookie: %+v", csrfCookie)
+	}
+	signupCSRF := extractHiddenCSRF(t, getSignup.Body.String())
+
+	// Missing CSRF token -> 403.
+	badSignupReq := httptest.NewRequest(http.MethodPost, "/signup", strings.NewReader(url.Values{
+		"username": {"alice"},
+		"password": {"correct-horse-battery-staple"},
+	}.Encode()))
+	badSignupReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	badSignupReq.AddCookie(csrfCookie)
+	badSignupW := httptest.NewRecorder()
+	h.ServeHTTP(badSignupW, badSignupReq)
+	if badSignupW.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on missing signup CSRF, got %d", badSignupW.Code)
+	}
+
+	// Valid signup -> 200 pending user.
+	goodSignupReq := httptest.NewRequest(http.MethodPost, "/signup", strings.NewReader(url.Values{
+		"csrf_token": {signupCSRF},
+		"username":   {"alice"},
+		"password":   {"correct-horse-battery-staple"},
+	}.Encode()))
+	goodSignupReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	goodSignupReq.RemoteAddr = "127.0.0.1:5000"
+	goodSignupReq.AddCookie(csrfCookie)
+	goodSignupW := httptest.NewRecorder()
+	h.ServeHTTP(goodSignupW, goodSignupReq)
+	if goodSignupW.Code != http.StatusOK || !strings.Contains(goodSignupW.Body.String(), "administrator must approve") {
+		t.Fatalf("valid signup failed: %d %s", goodSignupW.Code, goodSignupW.Body.String())
+	}
+
+	// 3. Pending user cannot log in.
+	loginReqPending := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader(url.Values{
+		"csrf_token": {signupCSRF},
+		"username":   {"alice"},
+		"password":   {"correct-horse-battery-staple"},
+		"next":       {"//evil.example/phish"},
+	}.Encode()))
+	loginReqPending.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	loginReqPending.RemoteAddr = "127.0.0.1:5001"
+	loginReqPending.AddCookie(csrfCookie)
+	loginPendingW := httptest.NewRecorder()
+	h.ServeHTTP(loginPendingW, loginReqPending)
+	if loginPendingW.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for pending user login, got %d", loginPendingW.Code)
+	}
+
+	// 4. Admin approves alice -> login succeeds AND open redirect //evil.example is neutralized to /.
+	u, err := st.GetUserByUsername(ctx, "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ApproveUser(ctx, u.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	loginReq := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader(url.Values{
+		"csrf_token": {signupCSRF},
+		"username":   {"alice"},
+		"password":   {"correct-horse-battery-staple"},
+		"next":       {"//evil.example/phish"},
+	}.Encode()))
+	loginReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	loginReq.RemoteAddr = "127.0.0.1:5002"
+	loginReq.AddCookie(csrfCookie)
+	loginW := httptest.NewRecorder()
+	h.ServeHTTP(loginW, loginReq)
+	if loginW.Code != http.StatusSeeOther || loginW.Header().Get("Location") != "/" {
+		t.Fatalf("expected 303 redirect to / (open redirect neutralized), got %d Location=%q", loginW.Code, loginW.Header().Get("Location"))
+	}
+	var sessCookie *http.Cookie
+	sessCookieCount := 0
+	for _, c := range loginW.Result().Cookies() {
+		if c.Name == "__Host-steam_session" {
+			sessCookieCount++
+			if c.Value != "" {
+				sessCookie = c
+			}
+		}
+	}
+	if sessCookie == nil || !sessCookie.HttpOnly || !sessCookie.Secure || sessCookieCount != 1 {
+		t.Fatalf("expected exactly 1 secure HttpOnly __Host-steam_session Set-Cookie (got %d): %+v", sessCookieCount, loginW.Result().Cookies())
+	}
+
+	// 5. DCR + GET /oauth/authorize (unauthenticated -> redirects to /login?next=..., authenticated -> consent page with AuthorizeCSP).
+	dcrReq := httptest.NewRequest(http.MethodPost, "/oauth/register", strings.NewReader(`{
+		"client_name": "Claude Desktop",
+		"redirect_uris": ["https://claude.ai/api/mcp/auth_callback"],
+		"token_endpoint_auth_method": "none"
+	}`))
+	dcrReq.RemoteAddr = "127.0.0.1:5003"
+	dcrW := httptest.NewRecorder()
+	h.ServeHTTP(dcrW, dcrReq)
+	if dcrW.Code != http.StatusCreated {
+		t.Fatalf("DCR failed: %d %s", dcrW.Code, dcrW.Body.String())
+	}
+	var dcrResp struct {
+		ClientID string `json:"client_id"`
+	}
+	_ = json.Unmarshal(dcrW.Body.Bytes(), &dcrResp)
+
+	verifier, _ := auth.RandomToken(48)
+	sum := sha256.Sum256([]byte(verifier))
+	challenge := base64.RawURLEncoding.EncodeToString(sum[:])
+
+	authQuery := url.Values{
+		"client_id":             {dcrResp.ClientID},
+		"redirect_uri":          {"https://claude.ai/api/mcp/auth_callback"},
+		"response_type":         {"code"},
+		"code_challenge":        {challenge},
+		"code_challenge_method": {"S256"},
+		"scope":                 {auth.ScopeRead},
+		"resource":              {baseURL + "/mcp"},
+		"state":                 {"st-42"},
+	}
+
+	// Unauthenticated GET /oauth/authorize redirects to /login?next=...
+	unauthAuthzW := httptest.NewRecorder()
+	h.ServeHTTP(unauthAuthzW, httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+authQuery.Encode(), nil))
+	if unauthAuthzW.Code != http.StatusFound || !strings.HasPrefix(unauthAuthzW.Header().Get("Location"), "/login?next=") {
+		t.Fatalf("expected 302 to /login?next=..., got %d %q", unauthAuthzW.Code, unauthAuthzW.Header().Get("Location"))
+	}
+
+	// Authenticated GET /oauth/authorize renders consent HTML with AuthorizeCSP (no form-action).
+	authzGetReq := httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+authQuery.Encode(), nil)
+	authzGetReq.AddCookie(sessCookie)
+	authzGetW := httptest.NewRecorder()
+	h.ServeHTTP(authzGetW, authzGetReq)
+	if authzGetW.Code != http.StatusOK || authzGetW.Header().Get("Content-Security-Policy") != AuthorizeCSP {
+		t.Fatalf("GET /oauth/authorize failed: %d CSP=%q", authzGetW.Code, authzGetW.Header().Get("Content-Security-Policy"))
+	}
+	consentCSRF := extractHiddenCSRF(t, authzGetW.Body.String())
+
+	// POST /oauth/authorize with bad CSRF -> 403.
+	badConsentForm := url.Values{}
+	for k, v := range authQuery {
+		badConsentForm[k] = v
+	}
+	badConsentForm.Set("csrf_token", "wrong-csrf")
+	badConsentForm.Set("decision", "approve")
+	badConsentForm.Set("granted_scope", auth.ScopeRead)
+	badConsentReq := httptest.NewRequest(http.MethodPost, "/oauth/authorize", strings.NewReader(badConsentForm.Encode()))
+	badConsentReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	badConsentReq.AddCookie(sessCookie)
+	badConsentW := httptest.NewRecorder()
+	h.ServeHTTP(badConsentW, badConsentReq)
+	if badConsentW.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on bad consent CSRF, got %d", badConsentW.Code)
+	}
+
+	// POST /oauth/authorize approve -> 302 callback with code & state.
+	goodConsentForm := url.Values{}
+	for k, v := range authQuery {
+		goodConsentForm[k] = v
+	}
+	goodConsentForm.Set("csrf_token", consentCSRF)
+	goodConsentForm.Set("decision", "approve")
+	goodConsentForm.Set("granted_scope", auth.ScopeRead)
+	goodConsentReq := httptest.NewRequest(http.MethodPost, "/oauth/authorize", strings.NewReader(goodConsentForm.Encode()))
+	goodConsentReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	goodConsentReq.AddCookie(sessCookie)
+	goodConsentW := httptest.NewRecorder()
+	h.ServeHTTP(goodConsentW, goodConsentReq)
+	if goodConsentW.Code != http.StatusFound {
+		t.Fatalf("expected 302 consent approval, got %d: %s", goodConsentW.Code, goodConsentW.Body.String())
+	}
+	cbURL, err := url.Parse(goodConsentW.Header().Get("Location"))
+	if err != nil || cbURL.Query().Get("code") == "" || cbURL.Query().Get("state") != "st-42" {
+		t.Fatalf("unexpected consent callback redirect: %q", goodConsentW.Header().Get("Location"))
+	}
+
+	// 6. Exchange code for access token -> call /mcp with Bearer token -> 200 OK.
+	tokReq := httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader(url.Values{
+		"grant_type":    {"authorization_code"},
+		"client_id":     {dcrResp.ClientID},
+		"code":          {cbURL.Query().Get("code")},
+		"redirect_uri":  {"https://claude.ai/api/mcp/auth_callback"},
+		"code_verifier": {verifier},
+		"resource":      {baseURL + "/mcp"},
+	}.Encode()))
+	tokReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	tokW := httptest.NewRecorder()
+	h.ServeHTTP(tokW, tokReq)
+	if tokW.Code != http.StatusOK {
+		t.Fatalf("POST /oauth/token failed: %d %s", tokW.Code, tokW.Body.String())
+	}
+	var tokResp struct {
+		AccessToken string `json:"access_token"`
+	}
+	_ = json.Unmarshal(tokW.Body.Bytes(), &tokResp)
+
+	mcpReq := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
+	mcpReq.Header.Set("Authorization", "Bearer "+tokResp.AccessToken)
+	mcpW := httptest.NewRecorder()
+	h.ServeHTTP(mcpW, mcpReq)
+	if mcpW.Code != http.StatusOK {
+		t.Fatalf("POST /mcp with OAuth access token failed: %d %s", mcpW.Code, mcpW.Body.String())
+	}
+
+	// 7. Admin denies alice -> session AND OAuth token immediately rejected.
+	if _, err := st.DenyUser(ctx, u.ID); err != nil {
+		t.Fatal(err)
+	}
+	mcpAfterDenyW := httptest.NewRecorder()
+	h.ServeHTTP(mcpAfterDenyW, httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`)))
+	if mcpAfterDenyW.Code != http.StatusUnauthorized || !strings.Contains(mcpAfterDenyW.Header().Get("WWW-Authenticate"), baseURL+"/.well-known/oauth-protected-resource") {
+		t.Fatalf("expected 401 with RFC 9728 header, got %d %q", mcpAfterDenyW.Code, mcpAfterDenyW.Header().Get("WWW-Authenticate"))
+	}
+	mcpRevokedReq := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
+	mcpRevokedReq.Header.Set("Authorization", "Bearer "+tokResp.AccessToken)
+	mcpRevokedW := httptest.NewRecorder()
+	h.ServeHTTP(mcpRevokedW, mcpRevokedReq)
+	if mcpRevokedW.Code != http.StatusUnauthorized {
+		t.Fatalf("expected denied user's OAuth token to get 401, got %d", mcpRevokedW.Code)
+	}
+
+	// 8. Re-approve, re-login, and test POST /logout CSRF enforcement & session invalidation.
+	_, _ = st.ApproveUser(ctx, u.ID)
+	loginReq2 := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader(url.Values{
+		"csrf_token": {signupCSRF},
+		"username":   {"alice"},
+		"password":   {"correct-horse-battery-staple"},
+	}.Encode()))
+	loginReq2.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	loginReq2.RemoteAddr = "127.0.0.1:5004"
+	loginReq2.AddCookie(csrfCookie)
+	loginW2 := httptest.NewRecorder()
+	h.ServeHTTP(loginW2, loginReq2)
+	var sessCookie2 *http.Cookie
+	for _, c := range loginW2.Result().Cookies() {
+		if c.Name == "__Host-steam_session" && c.Value != "" {
+			sessCookie2 = c
+		}
+	}
+	if sessCookie2 == nil {
+		t.Fatal("missing session cookie on second login")
+	}
+
+	// Logout with bad CSRF -> 403.
+	badLogoutReq := httptest.NewRequest(http.MethodPost, "/logout", strings.NewReader(url.Values{"csrf_token": {"bad"}}.Encode()))
+	badLogoutReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	badLogoutReq.AddCookie(sessCookie2)
+	badLogoutW := httptest.NewRecorder()
+	h.ServeHTTP(badLogoutW, badLogoutReq)
+	if badLogoutW.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on bad logout CSRF, got %d", badLogoutW.Code)
+	}
+
+	// Extract real session CSRF via GET /oauth/authorize, then POST /logout -> 303 + session destroyed.
+	authzGetReq2 := httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+authQuery.Encode(), nil)
+	authzGetReq2.AddCookie(sessCookie2)
+	authzGetW2 := httptest.NewRecorder()
+	h.ServeHTTP(authzGetW2, authzGetReq2)
+	sessCSRF2 := extractHiddenCSRF(t, authzGetW2.Body.String())
+
+	logoutReq := httptest.NewRequest(http.MethodPost, "/logout", strings.NewReader(url.Values{"csrf_token": {sessCSRF2}}.Encode()))
+	logoutReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	logoutReq.AddCookie(sessCookie2)
+	logoutW := httptest.NewRecorder()
+	h.ServeHTTP(logoutW, logoutReq)
+	if logoutW.Code != http.StatusSeeOther || logoutW.Header().Get("Location") != "/login" {
+		t.Fatalf("expected 303 to /login on logout, got %d %q", logoutW.Code, logoutW.Header().Get("Location"))
+	}
+	if _, _, ok := sessMgr.Current(ctx, authzGetReq2); ok {
+		t.Fatal("expected session destroyed in DB after logout")
+	}
+
+	// 9. /mcp rate-limit 429 includes CORS headers for browser MCP clients.
+	hLimited := NewHandler(Deps{
+		DB:                fakePinger{ok: true},
+		SearchEngine:      fakeEngine{},
+		MCPHandler:        mcpHandler,
+		MCPLimiter:        NewBoundedIPRateLimiter(1, time.Minute, 10, nil),
+		TrustProxyHeaders: true,
+	})
+	reqLim1 := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{}`))
+	reqLim1.RemoteAddr = "198.51.100.20:1111"
+	hLimited.ServeHTTP(httptest.NewRecorder(), reqLim1)
+	reqLim2 := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{}`))
+	reqLim2.RemoteAddr = "198.51.100.20:1112"
+	recLim2 := httptest.NewRecorder()
+	hLimited.ServeHTTP(recLim2, reqLim2)
+	if recLim2.Code != http.StatusTooManyRequests || recLim2.Header().Get("Access-Control-Allow-Origin") != "*" {
+		t.Fatalf("expected 429 with CORS header on /mcp, got %d ACAO=%q", recLim2.Code, recLim2.Header().Get("Access-Control-Allow-Origin"))
 	}
 }

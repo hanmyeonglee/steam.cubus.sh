@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"net"
 	"net/url"
 	"os"
 	"strconv"
@@ -17,6 +18,7 @@ const (
 	MaxStorefrontDelayMS = 60_000
 	DefaultPublicPort    = 8000
 	DefaultAdminPort     = 9090
+	DefaultPublicBaseURL = "http://127.0.0.1:8000"
 	DefaultUserAgent     = "steam.cubus.sh/0.1 (+https://steam.cubus.sh)"
 )
 
@@ -54,6 +56,7 @@ type Config struct {
 	CrawlerEnabledDefault           bool
 
 	// Server & Auth
+	PublicBaseURL  string
 	PublicHost     string
 	PublicPort     int
 	AdminPort      int
@@ -97,6 +100,7 @@ func Default() Config {
 		CrawlerInactiveRefreshDays:      90,
 		CrawlerIncrementalIntervalHours: 24,
 		CrawlerEnabledDefault:           true,
+		PublicBaseURL:                   DefaultPublicBaseURL,
 		PublicHost:                      "0.0.0.0",
 		PublicPort:                      DefaultPublicPort,
 		AdminPort:                       DefaultAdminPort,
@@ -213,6 +217,15 @@ func Load(getenv func(string) string) (Config, error) {
 	if cfg.PublicPort, err = parseInt(getenv, "PUBLIC_PORT", DefaultPublicPort, 1, 65535); err != nil {
 		return Config{}, err
 	}
+	if baseURL := strings.TrimSpace(getenv("PUBLIC_BASE_URL")); baseURL != "" {
+		normBase, err := normalizePublicBaseURL(baseURL)
+		if err != nil {
+			return Config{}, err
+		}
+		cfg.PublicBaseURL = normBase
+	} else {
+		cfg.PublicBaseURL = fmt.Sprintf("http://127.0.0.1:%d", cfg.PublicPort)
+	}
 	if cfg.AdminPort, err = parseInt(getenv, "ADMIN_PORT", DefaultAdminPort, 1, 65535); err != nil {
 		return Config{}, err
 	}
@@ -257,7 +270,8 @@ func Load(getenv func(string) string) (Config, error) {
 // String returns a redacted representation safe for logging.
 func (c Config) String() string {
 	return fmt.Sprintf(
-		"Config{Public=%s:%d AdminPort=%d AdminBindCIDR=%q DBBroker=%q DBPool=%d..%d GPUWorker=%q SteamKey=%s MCPToken=%s AdminToken=%s}",
+		"Config{PublicBaseURL=%q Public=%s:%d AdminPort=%d AdminBindCIDR=%q DBBroker=%q DBPool=%d..%d GPUWorker=%q SteamKey=%s MCPToken=%s AdminToken=%s}",
+		c.PublicBaseURL,
 		c.PublicHost,
 		c.PublicPort,
 		c.AdminPort,
@@ -280,6 +294,7 @@ func (c Config) GoString() string {
 // MarshalJSON serializes non-secret config fields only.
 func (c Config) MarshalJSON() ([]byte, error) {
 	return json.Marshal(map[string]any{
+		"public_base_url":    c.PublicBaseURL,
 		"public_host":        c.PublicHost,
 		"public_port":        c.PublicPort,
 		"admin_port":         c.AdminPort,
@@ -306,6 +321,41 @@ func redactState(secret string) string {
 		return "<unset>"
 	}
 	return "[redacted]"
+}
+
+func normalizePublicBaseURL(raw string) (string, error) {
+	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("PUBLIC_BASE_URL is not a valid URL: %w", err)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Hostname())
+	if (scheme != "http" && scheme != "https") || host == "" {
+		return "", fmt.Errorf("PUBLIC_BASE_URL must be an http:// or https:// URL")
+	}
+	if u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
+		return "", fmt.Errorf("PUBLIC_BASE_URL must be a bare origin without path, credentials, query, or fragment")
+	}
+	port := u.Port()
+	if port != "" {
+		p, perr := strconv.Atoi(port)
+		if perr != nil || p < 1 || p > 65535 {
+			return "", fmt.Errorf("PUBLIC_BASE_URL has invalid port %q", port)
+		}
+	} else if strings.HasSuffix(u.Host, ":") {
+		return "", fmt.Errorf("PUBLIC_BASE_URL has empty port")
+	}
+	if (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {
+		port = ""
+	}
+	authority := host
+	if port != "" {
+		authority = net.JoinHostPort(host, port)
+	} else if strings.Contains(host, ":") {
+		authority = "[" + host + "]"
+	}
+	return scheme + "://" + authority, nil
 }
 
 func validateInternalURL(name, raw string) error {

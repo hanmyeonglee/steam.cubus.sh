@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <title>Authorize Application · steam.cubus.sh</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <div class="brand-block">
+        <a class="brand-title" href="/">steam.cubus.sh</a>
+        <span class="brand-subtitle">MCP Authorization</span>
+      </div>
+      <div class="header-actions">
+        <span class="status-pill">Signed in as {{.User.Username}}</span>
+        <form method="post" action="/logout">
+          <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+          <button class="btn btn-ghost btn-sm" type="submit">Sign out</button>
+        </form>
+      </div>
+    </div>
+  </header>
+
+  <main class="container auth-layout">
+    <section class="auth-card">
+      <h1 class="auth-title">Authorize MCP Client</h1>
+      <p class="auth-subtitle"><strong>{{.ClientName}}</strong> wants to access the <code>steam.cubus.sh</code> MCP server.</p>
+      <p class="auth-meta">Redirect URI: <code class="mono">{{.RedirectURI}}</code></p>
+      {{if .Error}}<div class="auth-alert auth-alert-error" role="alert">{{.Error}}</div>{{end}}
+
+      <form class="auth-form" method="post" action="/oauth/authorize">
+        <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+        <input type="hidden" name="client_id" value="{{.ClientID}}">
+        <input type="hidden" name="redirect_uri" value="{{.RedirectURI}}">
+        <input type="hidden" name="response_type" value="code">
+        <input type="hidden" name="code_challenge" value="{{.CodeChallenge}}">
+        <input type="hidden" name="code_challenge_method" value="S256">
+        <input type="hidden" name="state" value="{{.State}}">
+        <input type="hidden" name="scope" value="{{.RequestedScope}}">
+        <input type="hidden" name="resource" value="{{.Resource}}">
+
+        <div class="field-group">
+          <span class="field-label">Requested permissions</span>
+          <div class="scope-list">
+            {{range .ScopeOptions}}
+              <label class="scope-item">
+                {{if .Required}}
+                  <input type="checkbox" name="granted_scope" value="{{.Name}}" checked disabled>
+                  <input type="hidden" name="granted_scope" value="{{.Name}}">
+                {{else}}
+                  <input type="checkbox" name="granted_scope" value="{{.Name}}" checked>
+                {{end}}
+                <span><code class="mono">{{.Name}}</code> — {{.Description}}</span>
+              </label>
+            {{end}}
+          </div>
+        </div>
+
+        <div class="auth-actions">
+          <button class="btn btn-primary" type="submit" name="decision" value="approve">Approve</button>
+          <button class="btn btn-danger" type="submit" name="decision" value="deny">Deny</button>
+        </div>
+      </form>
+    </section>
+  </main>
+</body>
+</html>

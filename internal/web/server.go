@@ -19,11 +19,12 @@ import (
 	"sync"
 	"time"
 
+	"steam.cubus.sh/internal/auth"
 	"steam.cubus.sh/internal/models"
 	"steam.cubus.sh/internal/search"
 )
 
-//go:embed static/*
+//go:embed static/* templates/*.html
 var staticFS embed.FS
 
 const (
@@ -234,6 +235,11 @@ type Deps struct {
 	DB                DBPinger
 	SearchEngine      search.Engine
 	MCPHandler        http.Handler
+	AuthStore         auth.Store
+	OAuthServer       *auth.OAuthServer
+	SessionManager    *auth.SessionManager
+	PasswordHasher    *auth.PasswordHasher
+	PublicBaseURL     string
 	GetCrawlerStatus  func() models.CrawlerStatus
 	GetEmbedderStatus func() models.EmbedderStatus
 	SearchLimiter     *BoundedIPRateLimiter
@@ -523,15 +529,35 @@ func NewHandler(deps Deps) http.Handler {
 		writeJSON(w, http.StatusOK, stats)
 	})
 
+	// OAuth 2.1 Discovery + DCR + Token + Revoke (CORS enabled for browser MCP clients, never cookie-authenticated)
+	if deps.OAuthServer != nil {
+		prmHandler := auth.CORSMiddleware(http.HandlerFunc(deps.OAuthServer.HandleProtectedResourceMetadata))
+		mux.Handle("/.well-known/oauth-protected-resource", prmHandler)
+		mux.Handle("/.well-known/oauth-protected-resource/mcp", prmHandler)
+		mux.Handle("/.well-known/oauth-authorization-server", auth.CORSMiddleware(http.HandlerFunc(deps.OAuthServer.HandleAuthServerMetadata)))
+		mux.Handle("/oauth/register", auth.CORSMiddleware(http.HandlerFunc(deps.OAuthServer.HandleRegister)))
+		mux.Handle("/oauth/token", auth.CORSMiddleware(http.HandlerFunc(deps.OAuthServer.HandleToken)))
+		mux.Handle("/oauth/revoke", auth.CORSMiddleware(http.HandlerFunc(deps.OAuthServer.HandleRevoke)))
+	}
+
+	// Cookie-authenticated Auth UI & OAuth 2.1 consent routes
+	if deps.AuthStore != nil && deps.SessionManager != nil && deps.PasswordHasher != nil {
+		ui := newAuthUI(deps)
+		ui.registerRoutes(mux)
+	}
+
 	var root http.Handler = mux
 	if deps.MCPHandler != nil {
+		mcpPipeline := auth.CORSMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !enforceLimit(w, r, mcpLimiter) {
+				return
+			}
+			deps.MCPHandler.ServeHTTP(w, r)
+		}))
 		inner := root
 		root = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/mcp" || r.URL.Path == "/mcp/" {
-				if !enforceLimit(w, r, mcpLimiter) {
-					return
-				}
-				deps.MCPHandler.ServeHTTP(w, r)
+				mcpPipeline.ServeHTTP(w, r)
 				return
 			}
 			inner.ServeHTTP(w, r)
