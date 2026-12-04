@@ -219,11 +219,13 @@ func TestWorkerPhasesEndToEnd(t *testing.T) {
 					},
 				},
 			})
-		case "/appreviews/367520":
+		case "/IUserReviewsService/GetAppReviews/v1/":
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"query_summary": map[string]any{"total_reviews": 100, "total_positive": 97, "review_score_desc": "Overwhelmingly Positive"},
-				"reviews": []any{
-					map[string]any{"recommendationid": "r1", "language": "english", "voted_up": true, "review": "Masterpiece", "author": map[string]any{"playtime_forever": 900}},
+				"response": map[string]any{
+					"query_summary": map[string]any{"total_reviews": 100, "total_positive": 97, "review_score_desc": "Overwhelmingly Positive"},
+					"reviews": []any{
+						map[string]any{"recommendationid": "r1", "language": "english", "voted_up": true, "review": "Masterpiece", "author": map[string]any{"playtime_forever": 900}},
+					},
 				},
 			})
 		case "/saleaction/ajaxgetdeckappcompatibilityreport":
