@@ -414,6 +414,10 @@ func (c *SteamClient) GetAppDetails(ctx context.Context, appid int64, language, 
 
 // 5. store.steampowered.com/appreviews/{appid}?json=1
 func (c *SteamClient) GetAppReviews(ctx context.Context, appid int64, language, reviewType string, numPerPage int) (map[string]any, []map[string]any, error) {
+	key, err := c.requireAPIKey()
+	if err != nil {
+		return nil, nil, err
+	}
 	if language == "" {
 		language = "english"
 	}
@@ -422,7 +426,8 @@ func (c *SteamClient) GetAppReviews(ctx context.Context, appid int64, language, 
 	}
 	numPerPage = max(1, min(numPerPage, 100))
 	params := url.Values{
-		"json":          {"1"},
+		"key":           {key},
+		"appid":         {strconv.FormatInt(appid, 10)},
 		"filter":        {"all"},
 		"language":      {language},
 		"review_type":   {reviewType},
@@ -430,12 +435,16 @@ func (c *SteamClient) GetAppReviews(ctx context.Context, appid int64, language, 
 		"day_range":     {"365"},
 		"num_per_page":  {strconv.Itoa(numPerPage)},
 	}
-	payload, err := c.requestJSON(ctx, fmt.Sprintf("%s/appreviews/%d", c.storeBase, appid), params, "storefront")
+	payload, err := c.requestJSON(ctx, fmt.Sprintf("%s/IUserReviewsService/GetAppReviews/v1/", c.apiBase), params, "api")
 	if err != nil {
 		return nil, nil, err
 	}
-	summary := asMap(payload["query_summary"])
-	raw := asSlice(payload["reviews"])
+	container := asMap(payload["response"])
+	if len(container) == 0 {
+		container = payload
+	}
+	summary := asMap(container["query_summary"])
+	raw := asSlice(container["reviews"])
 	reviews := make([]map[string]any, 0, len(raw))
 	for _, entry := range raw {
 		if m, ok := entry.(map[string]any); ok {
