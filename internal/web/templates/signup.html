@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <title>Request Account · steam.cubus.sh</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <div class="brand-block">
+        <a class="brand-title" href="/">steam.cubus.sh</a>
+        <span class="brand-subtitle">MCP Authorization</span>
+      </div>
+      <div class="header-actions">
+        <a class="btn btn-ghost btn-sm" href="/">Catalog</a>
+      </div>
+    </div>
+  </header>
+
+  <main class="container auth-layout">
+    <section class="auth-card">
+      <h1 class="auth-title">Request Account</h1>
+      <p class="auth-subtitle">New accounts require administrator approval before signing in.</p>
+      {{if .Error}}<div class="auth-alert auth-alert-error" role="alert">{{.Error}}</div>{{end}}
+      {{if .Notice}}<div class="auth-alert auth-alert-info" role="status">{{.Notice}}</div>{{end}}
+      <form class="auth-form" method="post" action="/signup">
+        <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+        <div class="field-group">
+          <label class="field-label" for="username">Username (3–64 chars: a-z, 0-9, ., _, -)</label>
+          <input class="text-input" id="username" name="username" type="text" autocomplete="username" required value="{{.Username}}">
+        </div>
+        <div class="field-group">
+          <label class="field-label" for="password">Password (12–128 bytes)</label>
+          <input class="text-input" id="password" name="password" type="password" autocomplete="new-password" required>
+        </div>
+        <div class="auth-actions">
+          <button class="btn btn-primary" type="submit">Submit request</button>
+          <a class="btn btn-secondary" href="/login">Back to sign in</a>
+        </div>
+      </form>
+    </section>
+  </main>
+</body>
+</html>

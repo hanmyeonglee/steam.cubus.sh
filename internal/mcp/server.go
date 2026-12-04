@@ -70,11 +70,13 @@ func ValidateBearerToken(raw string) (string, error) {
 
 // Deps configures the Streamable HTTP MCP handler.
 type Deps struct {
-	SearchEngine      search.Engine
-	MediaFetcher      MediaDownloader
-	BearerToken       string
-	GetCrawlerStatus  func() models.CrawlerStatus
-	GetEmbedderStatus func() models.EmbedderStatus
+	SearchEngine        search.Engine
+	MediaFetcher        MediaDownloader
+	BearerToken         string
+	OAuthVerifier       func(ctx context.Context, rawToken string) (bool, error)
+	ResourceMetadataURL string
+	GetCrawlerStatus    func() models.CrawlerStatus
+	GetEmbedderStatus   func() models.EmbedderStatus
 }
 
 // Handler serves JSON-RPC 2.0 Streamable HTTP MCP (2025-03-26) with fail-closed Bearer auth.
@@ -131,15 +133,29 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 
-	// Fail closed if MCP_BEARER_TOKEN is not configured.
-	if len(h.token) == 0 {
-		writeJSONError(w, r.Method, http.StatusServiceUnavailable, "MCP endpoint is disabled (MCP_BEARER_TOKEN not configured)")
+	// Fail closed if neither OAuth 2.1 nor static MCP_BEARER_TOKEN is configured.
+	if len(h.token) == 0 && h.deps.OAuthVerifier == nil {
+		writeJSONError(w, r.Method, http.StatusServiceUnavailable, "MCP endpoint is disabled (neither OAuth nor MCP_BEARER_TOKEN configured)")
 		return
 	}
 
-	authHeaders := r.Header.Values("Authorization")
-	if len(authHeaders) != 1 || !matchBearer(authHeaders[0], h.token) {
-		w.Header().Set("WWW-Authenticate", `Bearer realm="steam-mcp"`)
+	rawToken, hasBearer := extractBearerToken(r)
+	authorized := false
+	if hasBearer {
+		if len(h.token) > 0 && constantTimeTokenEqual(rawToken, h.token) {
+			authorized = true
+		} else if h.deps.OAuthVerifier != nil {
+			ok, err := h.deps.OAuthVerifier(r.Context(), rawToken)
+			if err != nil {
+				slog.Error("MCP OAuth token verification failed", "err", err)
+				writeJSONError(w, r.Method, http.StatusInternalServerError, "authentication service error")
+				return
+			}
+			authorized = ok
+		}
+	}
+	if !authorized {
+		w.Header().Set("WWW-Authenticate", h.wwwAuthenticateHeader())
 		writeJSONError(w, r.Method, http.StatusUnauthorized, "missing or invalid bearer token")
 		return
 	}
@@ -711,12 +727,27 @@ func jsonTextResult(v any) callToolResult {
 	}
 }
 
-func matchBearer(header string, expected []byte) bool {
-	parts := strings.Fields(header)
-	if len(parts) != 2 || !strings.EqualFold(parts[0], "bearer") {
-		return false
+func (h *Handler) wwwAuthenticateHeader() string {
+	if meta := strings.TrimSpace(h.deps.ResourceMetadataURL); meta != "" {
+		return fmt.Sprintf("Bearer resource_metadata=%q, scope=%q", meta, "steam:read")
 	}
-	got := []byte(parts[1])
+	return `Bearer realm="steam-mcp"`
+}
+
+func extractBearerToken(r *http.Request) (string, bool) {
+	authHeaders := r.Header.Values("Authorization")
+	if len(authHeaders) != 1 {
+		return "", false
+	}
+	parts := strings.Fields(authHeaders[0])
+	if len(parts) != 2 || !strings.EqualFold(parts[0], "bearer") || parts[1] == "" {
+		return "", false
+	}
+	return parts[1], true
+}
+
+func constantTimeTokenEqual(raw string, expected []byte) bool {
+	got := []byte(raw)
 	return len(got) == len(expected) && subtle.ConstantTimeCompare(got, expected) == 1
 }
 

@@ -8,7 +8,9 @@ import (
 	"net/netip"
 	"strings"
 	"testing"
+	"time"
 
+	"steam.cubus.sh/internal/auth"
 	"steam.cubus.sh/internal/config"
 	"steam.cubus.sh/internal/db"
 	"steam.cubus.sh/internal/models"
@@ -163,5 +165,119 @@ func TestAdminGuardCIDRIgnoresXFFAndSettingsContract(t *testing.T) {
 	}
 	if len(flat) != 3 {
 		t.Fatalf("expected strictly 3 flat settings keys, got %v", flat)
+	}
+}
+
+func TestAdminUsersLifecycleAndRevocation(t *testing.T) {
+	ctx := context.Background()
+	cfg := config.Default()
+	cfg.AdminBindCIDR = "172.31.0.0/24"
+	cfg.AdminAllowCIDR = "172.31.0.2/32"
+	cfg.AdminAPIToken = "secret-admin-token-123456"
+	acfg, err := LoadConfig(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	memStore := auth.NewMemoryStore()
+	u, err := memStore.CreateUser(ctx, "bob", "$argon2id$v=19$m=65536,t=3,p=1$salt$secret-hash-must-not-leak", models.UserStatusPending)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	h, err := NewHandler(HandlerDeps{
+		Config:        acfg,
+		SettingsStore: &fakeAdminStore{},
+		UserStore:     memStore,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	call := func(method, target string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, target, nil)
+		req.RemoteAddr = "172.31.0.2:43210"
+		req.Header.Set("Authorization", "Bearer secret-admin-token-123456")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Manifest advertises users capability, user_capabilities, empty user_columns, and user endpoints.
+	recM := call(http.MethodGet, "/admin/v1/manifest")
+	if recM.Code != http.StatusOK {
+		t.Fatalf("manifest failed: %d", recM.Code)
+	}
+	var man struct {
+		Capabilities     []string          `json:"capabilities"`
+		UserCapabilities map[string]bool   `json:"user_capabilities"`
+		Endpoints        map[string]string `json:"endpoints"`
+	}
+	if err := json.Unmarshal(recM.Body.Bytes(), &man); err != nil {
+		t.Fatal(err)
+	}
+	if !man.UserCapabilities["approve"] || !man.UserCapabilities["deny"] {
+		t.Fatalf("expected approve/deny user_capabilities, got %+v", man.UserCapabilities)
+	}
+	if man.Endpoints["users_list"] != "GET /admin/v1/users" ||
+		man.Endpoints["user_approve"] != "POST /admin/v1/users/{id}/approve" ||
+		man.Endpoints["user_deny"] != "POST /admin/v1/users/{id}/deny" {
+		t.Fatalf("unexpected manifest endpoints: %+v", man.Endpoints)
+	}
+
+	// GET /admin/v1/users returns pending user and NEVER exposes password_hash.
+	recL := call(http.MethodGet, "/admin/v1/users")
+	if recL.Code != http.StatusOK {
+		t.Fatalf("list users failed: %d %s", recL.Code, recL.Body.String())
+	}
+	if strings.Contains(recL.Body.String(), "password_hash") || strings.Contains(recL.Body.String(), "secret-hash") {
+		t.Fatalf("password hash leaked in /admin/v1/users: %s", recL.Body.String())
+	}
+
+	// Invalid status filter returns 400.
+	if recBad := call(http.MethodGet, "/admin/v1/users?status=bogus"); recBad.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid status filter, got %d", recBad.Code)
+	}
+
+	// Approve user -> status becomes active.
+	recApp := call(http.MethodPost, "/admin/v1/users/"+u.ID+"/approve")
+	if recApp.Code != http.StatusOK || !strings.Contains(recApp.Body.String(), `"status":"active"`) {
+		t.Fatalf("approve failed: %d %s", recApp.Code, recApp.Body.String())
+	}
+
+	// Create active session + OAuth token for bob, then deny via Admin API.
+	rawSess := "session-secret-token"
+	_ = memStore.CreateUserSession(ctx, models.UserSession{
+		TokenHash: auth.SHA256Bytes(rawSess),
+		UserID:    u.ID,
+		CSRFToken: "csrf-123",
+		ExpiresAt: time.Now().UTC().Add(time.Hour),
+	})
+	rawOAuth := "oauth-secret-token"
+	famID, _ := models.NewUUIDv4()
+	_ = memStore.CreateOAuthToken(ctx, models.OAuthToken{
+		FamilyID:        famID,
+		AccessTokenHash: auth.SHA256Bytes(rawOAuth),
+		ClientID:        "cli-1",
+		UserID:          u.ID,
+		Scope:           auth.ScopeRead,
+		Resource:        "https://steam.cubus.sh/mcp",
+		AccessExpiresAt: time.Now().UTC().Add(time.Hour),
+	})
+
+	recDeny := call(http.MethodPost, "/admin/v1/users/"+u.ID+"/deny")
+	if recDeny.Code != http.StatusOK || !strings.Contains(recDeny.Body.String(), `"status":"denied"`) {
+		t.Fatalf("deny failed: %d %s", recDeny.Code, recDeny.Body.String())
+	}
+	if _, _, err := memStore.GetUserSession(ctx, auth.SHA256Bytes(rawSess)); err == nil {
+		t.Fatal("expected user session deleted immediately on deny")
+	}
+	if _, _, err := memStore.GetActiveAccessToken(ctx, auth.SHA256Bytes(rawOAuth)); err == nil {
+		t.Fatal("expected OAuth token revoked immediately on deny")
+	}
+
+	// Unknown user ID returns 404.
+	if rec404 := call(http.MethodPost, "/admin/v1/users/00000000-0000-0000-0000-000000000000/approve"); rec404.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown user approve, got %d", rec404.Code)
 	}
 }

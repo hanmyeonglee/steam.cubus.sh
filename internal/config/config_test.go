@@ -19,6 +19,9 @@ func TestLoadDefaultsAndOverrides(t *testing.T) {
 	if cfg.PublicPort != 8000 || cfg.AdminPort != 9090 {
 		t.Fatalf("unexpected default ports: %d / %d", cfg.PublicPort, cfg.AdminPort)
 	}
+	if cfg.PublicBaseURL != "http://127.0.0.1:8000" {
+		t.Fatalf("unexpected default PUBLIC_BASE_URL: %q", cfg.PublicBaseURL)
+	}
 	if cfg.DBPoolMaxConns != 8 || cfg.DBPoolMinConns != 1 {
 		t.Fatalf("unexpected default pool bounds: %d..%d", cfg.DBPoolMinConns, cfg.DBPoolMaxConns)
 	}
@@ -27,6 +30,7 @@ func TestLoadDefaultsAndOverrides(t *testing.T) {
 	}
 
 	cfg2, err := Load(mapEnv(map[string]string{
+		"PUBLIC_BASE_URL":            "HTTPS://STEAM.CUBUS.SH:443/",
 		"GPU_WORKER_URL":             "http://gpu-worker:8080/",
 		"DB_POOL_MIN_SIZE":           "2",
 		"DB_POOL_MAX_SIZE":           "10",
@@ -43,6 +47,9 @@ func TestLoadDefaultsAndOverrides(t *testing.T) {
 	}))
 	if err != nil {
 		t.Fatalf("Load overrides failed: %v", err)
+	}
+	if cfg2.PublicBaseURL != "https://steam.cubus.sh" {
+		t.Fatalf("expected PUBLIC_BASE_URL trailing slash trimmed, got %q", cfg2.PublicBaseURL)
 	}
 	if cfg2.GPUWorkerURL != "http://gpu-worker:8080" {
 		t.Fatalf("expected trailing slash trimmed, got %q", cfg2.GPUWorkerURL)
@@ -80,6 +87,9 @@ func TestLoadValidationErrors(t *testing.T) {
 		{"delay too low", map[string]string{"STEAM_DEFAULT_DELAY_MS": "499"}},
 		{"delay too high", map[string]string{"STEAM_DEFAULT_DELAY_MS": "60001"}},
 		{"bad gpu worker scheme", map[string]string{"GPU_WORKER_URL": "ftp://gpu-worker:8080"}},
+		{"bad public base url scheme", map[string]string{"PUBLIC_BASE_URL": "ftp://steam.cubus.sh"}},
+		{"public base url with path", map[string]string{"PUBLIC_BASE_URL": "https://steam.cubus.sh/sub"}},
+		{"public base url with userinfo", map[string]string{"PUBLIC_BASE_URL": "https://u:p@steam.cubus.sh"}},
 		{"gpu worker userinfo", map[string]string{"GPU_WORKER_URL": "http://u:p@gpu-worker:8080"}},
 		{"gpu worker fragment", map[string]string{"GPU_WORKER_URL": "http://gpu-worker:8080#x"}},
 		{"bad bool", map[string]string{"CRAWLER_ENABLED_DEFAULT": "maybe"}},

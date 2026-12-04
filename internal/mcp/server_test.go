@@ -194,3 +194,70 @@ func TestMCPProtocolAndAll5Tools(t *testing.T) {
 		t.Fatalf("expected 405 Allow: POST, DELETE, got %d %q", rGet.Code, rGet.Header().Get("Allow"))
 	}
 }
+
+func TestMCPOAuth21AuthAndRFC9728Header(t *testing.T) {
+	const metaURL = "https://steam.cubus.sh/.well-known/oauth-protected-resource"
+	validTokens := map[string]bool{"oauth-valid-access-token": true}
+
+	// OAuth 2.1 works even when static MCP_BEARER_TOKEN is empty.
+	h, err := NewHandler(Deps{
+		SearchEngine:        &fakeSearchEngine{},
+		MediaFetcher:        &fakeMediaDownloader{data: makePNG(t, 600, 400)},
+		BearerToken:         "",
+		ResourceMetadataURL: metaURL,
+		OAuthVerifier: func(_ context.Context, rawToken string) (bool, error) {
+			return validTokens[rawToken], nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Missing token returns 401 with RFC 9728 WWW-Authenticate header.
+	recUnauth := httptest.NewRecorder()
+	h.ServeHTTP(recUnauth, httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`)))
+	if recUnauth.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without token, got %d", recUnauth.Code)
+	}
+	wantHeader := `Bearer resource_metadata="https://steam.cubus.sh/.well-known/oauth-protected-resource", scope="steam:read"`
+	if got := recUnauth.Header().Get("WWW-Authenticate"); got != wantHeader {
+		t.Fatalf("unexpected WWW-Authenticate: got %q, want %q", got, wantHeader)
+	}
+
+	// Valid OAuth token succeeds.
+	reqOK := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
+	reqOK.Header.Set("Authorization", "Bearer oauth-valid-access-token")
+	recOK := httptest.NewRecorder()
+	h.ServeHTTP(recOK, reqOK)
+	if recOK.Code != http.StatusOK {
+		t.Fatalf("expected 200 with valid OAuth token, got %d: %s", recOK.Code, recOK.Body.String())
+	}
+
+	// Revoked token returns 401 with RFC 9728 WWW-Authenticate.
+	delete(validTokens, "oauth-valid-access-token")
+	recRevoked := httptest.NewRecorder()
+	h.ServeHTTP(recRevoked, reqOK)
+	if recRevoked.Code != http.StatusUnauthorized || recRevoked.Header().Get("WWW-Authenticate") != wantHeader {
+		t.Fatalf("expected 401 with RFC 9728 header after revocation, got %d %q", recRevoked.Code, recRevoked.Header().Get("WWW-Authenticate"))
+	}
+
+	// Static MCP_BEARER_TOKEN still works as secondary fallback alongside OAuth.
+	hBoth, err := NewHandler(Deps{
+		SearchEngine:        &fakeSearchEngine{},
+		BearerToken:         "static-fallback-token-1234",
+		ResourceMetadataURL: metaURL,
+		OAuthVerifier: func(_ context.Context, _ string) (bool, error) {
+			return false, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqStatic := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
+	reqStatic.Header.Set("Authorization", "Bearer static-fallback-token-1234")
+	recStatic := httptest.NewRecorder()
+	hBoth.ServeHTTP(recStatic, reqStatic)
+	if recStatic.Code != http.StatusOK {
+		t.Fatalf("expected 200 with static fallback token, got %d", recStatic.Code)
+	}
+}

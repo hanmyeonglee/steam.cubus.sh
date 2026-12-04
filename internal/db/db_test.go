@@ -152,6 +152,11 @@ func TestMigrationDDLInvariants(t *testing.T) {
 		"halfvec(512)",
 		"USING hnsw (embedding halfvec_cosine_ops)",
 		"DROP COLUMN IF EXISTS embedder_device",
+		"CREATE TABLE IF NOT EXISTS users",
+		"CREATE TABLE IF NOT EXISTS user_sessions",
+		"CREATE TABLE IF NOT EXISTS oauth_clients",
+		"CREATE TABLE IF NOT EXISTS oauth_auth_codes",
+		"CREATE TABLE IF NOT EXISTS oauth_tokens",
 	} {
 		if !strings.Contains(joined, needle) {
 			t.Fatalf("migration DDL missing %q", needle)

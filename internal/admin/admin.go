@@ -227,10 +227,18 @@ type SettingsStore interface {
 	UpdateRuntimeSettings(ctx context.Context, patch db.RuntimeSettingsPatch) (models.RuntimeSettings, error)
 }
 
+// UserStore abstracts user management persistence for the Admin API.
+type UserStore interface {
+	ListUsers(ctx context.Context, statusFilter string) ([]models.User, error)
+	ApproveUser(ctx context.Context, id string) (models.User, error)
+	DenyUser(ctx context.Context, id string) (models.User, error)
+}
+
 // HandlerDeps wires dependencies into the internal Admin API HTTP handler.
 type HandlerDeps struct {
 	Config                   Config
 	SettingsStore            SettingsStore
+	UserStore                UserStore
 	SearchEngine             search.Engine
 	GetCrawlerStatus         func() models.CrawlerStatus
 	GetEmbedderStatus        func() models.EmbedderStatus
@@ -239,7 +247,7 @@ type HandlerDeps struct {
 
 // NewHandler builds the internal Admin API HTTP handler with strict TCP peer CIDR
 // enforcement (never trusting X-Forwarded-For), optional constant-time Bearer token auth,
-// and flat secret-free settings endpoints.
+// user approval/revocation endpoints, and flat secret-free settings endpoints.
 func NewHandler(deps HandlerDeps) (http.Handler, error) {
 	if !deps.Config.Enabled {
 		return nil, errors.New("admin API cannot be created without a validated ADMIN_BIND_CIDR")
@@ -251,14 +259,85 @@ func NewHandler(deps HandlerDeps) (http.Handler, error) {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"service":      "steam",
 			"version":      AppVersion,
-			"capabilities": []string{"settings"},
+			"capabilities": []string{"users", "settings"},
+			"user_capabilities": map[string]bool{
+				"approve": true,
+				"deny":    true,
+			},
+			"user_columns": []any{},
 			"endpoints": map[string]string{
+				"users_list":      "GET /admin/v1/users",
+				"user_approve":    "POST /admin/v1/users/{id}/approve",
+				"user_deny":       "POST /admin/v1/users/{id}/deny",
 				"settings_get":    "GET /admin/v1/settings",
 				"settings_update": "PATCH /admin/v1/settings",
 				"stats":           "GET /admin/v1/stats",
 			},
 			"settings_schema": SettingsSchema,
 		})
+	})
+
+	mux.HandleFunc("GET /admin/v1/users", func(w http.ResponseWriter, r *http.Request) {
+		if deps.UserStore == nil {
+			writeAdminError(w, http.StatusServiceUnavailable, "user store not configured")
+			return
+		}
+		statusFilter := strings.TrimSpace(r.URL.Query().Get("status"))
+		if statusFilter != "" &&
+			statusFilter != models.UserStatusPending &&
+			statusFilter != models.UserStatusActive &&
+			statusFilter != models.UserStatusDenied {
+			writeAdminError(w, http.StatusBadRequest, "invalid status filter (expected pending, active, or denied)")
+			return
+		}
+		users, err := deps.UserStore.ListUsers(r.Context(), statusFilter)
+		if err != nil {
+			slog.Error("admin GET /admin/v1/users failed", "err", err)
+			writeAdminError(w, http.StatusInternalServerError, "failed to list users")
+			return
+		}
+		if users == nil {
+			users = []models.User{}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"users": users})
+	})
+
+	mux.HandleFunc("POST /admin/v1/users/{id}/approve", func(w http.ResponseWriter, r *http.Request) {
+		if deps.UserStore == nil {
+			writeAdminError(w, http.StatusServiceUnavailable, "user store not configured")
+			return
+		}
+		id := strings.TrimSpace(r.PathValue("id"))
+		u, err := deps.UserStore.ApproveUser(r.Context(), id)
+		if errors.Is(err, models.ErrNotFound) {
+			writeAdminError(w, http.StatusNotFound, "user not found")
+			return
+		}
+		if err != nil {
+			slog.Error("admin POST /admin/v1/users/{id}/approve failed", "id", id, "err", err)
+			writeAdminError(w, http.StatusInternalServerError, "failed to approve user")
+			return
+		}
+		writeJSON(w, http.StatusOK, u)
+	})
+
+	mux.HandleFunc("POST /admin/v1/users/{id}/deny", func(w http.ResponseWriter, r *http.Request) {
+		if deps.UserStore == nil {
+			writeAdminError(w, http.StatusServiceUnavailable, "user store not configured")
+			return
+		}
+		id := strings.TrimSpace(r.PathValue("id"))
+		u, err := deps.UserStore.DenyUser(r.Context(), id)
+		if errors.Is(err, models.ErrNotFound) {
+			writeAdminError(w, http.StatusNotFound, "user not found")
+			return
+		}
+		if err != nil {
+			slog.Error("admin POST /admin/v1/users/{id}/deny failed", "id", id, "err", err)
+			writeAdminError(w, http.StatusInternalServerError, "failed to deny user")
+			return
+		}
+		writeJSON(w, http.StatusOK, u)
 	})
 
 	mux.HandleFunc("GET /admin/v1/settings", func(w http.ResponseWriter, r *http.Request) {

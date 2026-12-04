@@ -11,10 +11,12 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
 	"steam.cubus.sh/internal/admin"
+	"steam.cubus.sh/internal/auth"
 	"steam.cubus.sh/internal/config"
 	"steam.cubus.sh/internal/crawler"
 	"steam.cubus.sh/internal/db"
@@ -104,12 +106,18 @@ func main() {
 	embedderWorker := embedder.NewWorker(embedder.NewPGStore(database), gpuClient, mediaFetcher, cfg)
 	searchService := search.NewService(database, gpuClient)
 
+	oauthServer := auth.NewOAuthServer(database, cfg.PublicBaseURL)
+	sessionMgr := auth.NewSessionManager(database, strings.HasPrefix(strings.ToLower(cfg.PublicBaseURL), "https://"))
+	passwordHasher := auth.NewPasswordHasher(4)
+
 	mcpHandler, err := mcp.NewHandler(mcp.Deps{
-		SearchEngine:      searchService,
-		MediaFetcher:      mediaFetcher,
-		BearerToken:       cfg.MCPBearerToken,
-		GetCrawlerStatus:  crawlerWorker.Status,
-		GetEmbedderStatus: embedderWorker.Status,
+		SearchEngine:        searchService,
+		MediaFetcher:        mediaFetcher,
+		BearerToken:         cfg.MCPBearerToken,
+		OAuthVerifier:       oauthServer.VerifyAccessToken,
+		ResourceMetadataURL: oauthServer.ResourceMetadataURL(),
+		GetCrawlerStatus:    crawlerWorker.Status,
+		GetEmbedderStatus:   embedderWorker.Status,
 	})
 	if err != nil {
 		slog.Error("MCP configuration error", "err", err)
@@ -120,6 +128,11 @@ func main() {
 		DB:                database,
 		SearchEngine:      searchService,
 		MCPHandler:        mcpHandler,
+		AuthStore:         database,
+		OAuthServer:       oauthServer,
+		SessionManager:    sessionMgr,
+		PasswordHasher:    passwordHasher,
+		PublicBaseURL:     cfg.PublicBaseURL,
 		GetCrawlerStatus:  crawlerWorker.Status,
 		GetEmbedderStatus: embedderWorker.Status,
 		TrustProxyHeaders: true,
@@ -147,6 +160,7 @@ func main() {
 		adminHandler, err := admin.NewHandler(admin.HandlerDeps{
 			Config:                   adminCfg,
 			SettingsStore:            database,
+			UserStore:                database,
 			SearchEngine:             searchService,
 			GetCrawlerStatus:         crawlerWorker.Status,
 			GetEmbedderStatus:        embedderWorker.Status,
@@ -173,12 +187,30 @@ func main() {
 	crawlerWorker.Start(workerCtx)
 	embedderWorker.Start(workerCtx)
 
-	mcpAuthState := "disabled-fail-closed"
+	go func() {
+		ticker := time.NewTicker(15 * time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-workerCtx.Done():
+				return
+			case <-ticker.C:
+				reapCtx, cancelReap := context.WithTimeout(workerCtx, 10*time.Second)
+				if err := database.ReapExpiredAuth(reapCtx); err != nil {
+					slog.Warn("auth expiry reaper error", "err", err)
+				}
+				cancelReap()
+			}
+		}
+	}()
+
+	mcpAuthState := "oauth2.1"
 	if cfg.MCPBearerToken != "" {
-		mcpAuthState = "enabled"
+		mcpAuthState = "oauth2.1+static-bearer"
 	}
 	slog.Info("public API + Web UI + MCP starting",
 		"bind", publicAddr,
+		"public_base_url", cfg.PublicBaseURL,
 		"mcp_auth", mcpAuthState,
 		"gpu_worker_configured", gpuClient.Available(),
 	)

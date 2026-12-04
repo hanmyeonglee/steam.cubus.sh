@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <title>Sign in · steam.cubus.sh</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <div class="brand-block">
+        <a class="brand-title" href="/">steam.cubus.sh</a>
+        <span class="brand-subtitle">MCP Authorization</span>
+      </div>
+      <div class="header-actions">
+        <a class="btn btn-ghost btn-sm" href="/">Catalog</a>
+      </div>
+    </div>
+  </header>
+
+  <main class="container auth-layout">
+    <section class="auth-card">
+      <h1 class="auth-title">Sign in</h1>
+      <p class="auth-subtitle">Sign in to authorize MCP clients for <code>steam.cubus.sh</code>.</p>
+      {{if .Error}}<div class="auth-alert auth-alert-error" role="alert">{{.Error}}</div>{{end}}
+      {{if .Notice}}<div class="auth-alert auth-alert-info" role="status">{{.Notice}}</div>{{end}}
+      <form class="auth-form" method="post" action="/login">
+        <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+        <input type="hidden" name="next" value="{{.Next}}">
+        <div class="field-group">
+          <label class="field-label" for="username">Username</label>
+          <input class="text-input" id="username" name="username" type="text" autocomplete="username" required value="{{.Username}}">
+        </div>
+        <div class="field-group">
+          <label class="field-label" for="password">Password</label>
+          <input class="text-input" id="password" name="password" type="password" autocomplete="current-password" required>
+        </div>
+        <div class="auth-actions">
+          <button class="btn btn-primary" type="submit">Sign in</button>
+          <a class="btn btn-secondary" href="/signup">Request account</a>
+        </div>
+      </form>
+    </section>
+  </main>
+</body>
+</html>

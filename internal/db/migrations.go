@@ -211,6 +211,74 @@ var SchemaStatements = []string{
 		value TEXT NOT NULL DEFAULT '',
 		updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 	);`,
+
+	// Additive OAuth 2.1 Authorization Server & User Management schema (safe on existing DBs).
+	`CREATE TABLE IF NOT EXISTS users (
+		id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+		username TEXT NOT NULL UNIQUE,
+		password_hash TEXT NOT NULL,
+		status TEXT NOT NULL CHECK (status IN ('pending', 'active', 'denied')),
+		created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+		updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+	);`,
+
+	`CREATE TABLE IF NOT EXISTS user_sessions (
+		token_hash BYTEA PRIMARY KEY,
+		user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		csrf_token TEXT NOT NULL,
+		expires_at TIMESTAMPTZ NOT NULL,
+		created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+	);`,
+	`CREATE INDEX IF NOT EXISTS idx_user_sessions_user_id ON user_sessions (user_id);`,
+	`CREATE INDEX IF NOT EXISTS idx_user_sessions_expires_at ON user_sessions (expires_at);`,
+
+	`CREATE TABLE IF NOT EXISTS oauth_clients (
+		client_id TEXT PRIMARY KEY,
+		client_name TEXT NOT NULL,
+		redirect_uris JSONB NOT NULL,
+		grant_types JSONB NOT NULL,
+		response_types JSONB NOT NULL DEFAULT '["code"]'::jsonb,
+		token_endpoint_auth_method TEXT NOT NULL,
+		created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+		last_used_at TIMESTAMPTZ NULL
+	);`,
+
+	`CREATE TABLE IF NOT EXISTS oauth_auth_codes (
+		code_hash BYTEA PRIMARY KEY,
+		family_id UUID NOT NULL,
+		client_id TEXT NOT NULL REFERENCES oauth_clients(client_id) ON DELETE CASCADE,
+		user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		redirect_uri TEXT NOT NULL,
+		scope TEXT NOT NULL,
+		resource TEXT NOT NULL,
+		code_challenge TEXT NOT NULL,
+		code_challenge_method TEXT NOT NULL DEFAULT 'S256',
+		expires_at TIMESTAMPTZ NOT NULL,
+		used_at TIMESTAMPTZ NULL,
+		replayed_at TIMESTAMPTZ NULL,
+		created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+	);`,
+	`CREATE INDEX IF NOT EXISTS idx_oauth_auth_codes_expires_at ON oauth_auth_codes (expires_at);`,
+	`CREATE INDEX IF NOT EXISTS idx_oauth_auth_codes_family_id ON oauth_auth_codes (family_id);`,
+
+	`CREATE TABLE IF NOT EXISTS oauth_tokens (
+		id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+		family_id UUID NOT NULL,
+		access_token_hash BYTEA NOT NULL UNIQUE,
+		refresh_token_hash BYTEA UNIQUE,
+		client_id TEXT NOT NULL REFERENCES oauth_clients(client_id) ON DELETE CASCADE,
+		user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		scope TEXT NOT NULL,
+		resource TEXT NOT NULL,
+		access_expires_at TIMESTAMPTZ NOT NULL,
+		refresh_expires_at TIMESTAMPTZ NULL,
+		rotated_at TIMESTAMPTZ NULL,
+		revoked_at TIMESTAMPTZ NULL,
+		created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+	);`,
+	`CREATE INDEX IF NOT EXISTS idx_oauth_tokens_user_id ON oauth_tokens (user_id);`,
+	`CREATE INDEX IF NOT EXISTS idx_oauth_tokens_family_id ON oauth_tokens (family_id);`,
+	`CREATE INDEX IF NOT EXISTS idx_oauth_tokens_client_id ON oauth_tokens (client_id);`,
 }
 
 // RunMigrations applies idempotent extensions, tables, indexes, and singleton defaults inside a transaction.
