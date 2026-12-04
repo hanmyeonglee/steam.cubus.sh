@@ -3,9 +3,11 @@ package admin
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -14,6 +16,7 @@ import (
 	"steam.cubus.sh/internal/config"
 	"steam.cubus.sh/internal/db"
 	"steam.cubus.sh/internal/models"
+	"steam.cubus.sh/internal/search"
 )
 
 type fakeAdminStore struct {
@@ -279,5 +282,274 @@ func TestAdminUsersLifecycleAndRevocation(t *testing.T) {
 	// Unknown user ID returns 404.
 	if rec404 := call(http.MethodPost, "/admin/v1/users/00000000-0000-0000-0000-000000000000/approve"); rec404.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 for unknown user approve, got %d", rec404.Code)
+	}
+}
+
+type fakeSearchEngine struct {
+	stats models.CatalogStats
+	err   error
+}
+
+func (f *fakeSearchEngine) SearchTitles(context.Context, search.SearchParams) (models.SearchResult, error) {
+	return models.SearchResult{}, nil
+}
+func (f *fakeSearchEngine) FindSimilarTitles(context.Context, string, []string, bool, int) (*models.SimilarResult, error) {
+	return nil, nil
+}
+func (f *fakeSearchEngine) GetTitleDetails(context.Context, int64) (*models.TitleDetails, error) {
+	return nil, nil
+}
+func (f *fakeSearchEngine) GetTitleVisualURLs(context.Context, int64, int) ([]models.VisualAsset, error) {
+	return nil, nil
+}
+func (f *fakeSearchEngine) GetCatalogStats(_ context.Context, cs models.CrawlerStatus, es models.EmbedderStatus) (models.CatalogStats, error) {
+	if f.err != nil {
+		return models.CatalogStats{}, f.err
+	}
+	st := f.stats
+	st.Crawler = cs
+	st.Embedder = es
+	return st, nil
+}
+
+func TestAdminManifestAndStatsContract(t *testing.T) {
+	cfg := config.Default()
+	cfg.AdminBindCIDR = "172.31.0.0/24"
+	cfg.AdminAllowCIDR = "172.31.0.2/32"
+	cfg.AdminAPIToken = "secret-admin-token-123456"
+	acfg, err := LoadConfig(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	appid := int64(620)
+	activeCh := "text"
+	last429 := time.Date(2026, 12, 4, 1, 2, 3, 0, time.UTC)
+
+	eng := &fakeSearchEngine{
+		stats: models.CatalogStats{
+			TotalTitles:          2000,
+			BasicSynced:          1700,
+			DetailsSynced:        900,
+			ReviewsSynced:        650,
+			ExtrasSynced:         400,
+			RelatedAppsCount:     120,
+			TagsCount:            450,
+			ReviewsCount:         18500,
+			AchievementsCount:    3400,
+			PatchNotesCount:      900,
+			SimilarTitlesCount:   1200,
+			TextEmbedded:         800,
+			VisualEmbeddedTitles: 300,
+			VisualEmbeddedFrames: 1234,
+			AudioEmbedded:        150,
+			ErrorTitles:          7,
+			RuntimeSettings: models.RuntimeSettings{
+				CrawlerEnabled:    true,
+				StorefrontDelayMS: 1500,
+				EmbedderEnabled:   true,
+			},
+			Last429At:     &last429,
+			Total429Count: 3,
+		},
+	}
+
+	h, err := NewHandler(HandlerDeps{
+		Config:        acfg,
+		SettingsStore: &fakeAdminStore{},
+		SearchEngine:  eng,
+		GetCrawlerStatus: func() models.CrawlerStatus {
+			return models.CrawlerStatus{
+				Running:      true,
+				Phase:        "basic_browse_batch",
+				CurrentAppID: &appid,
+			}
+		},
+		GetEmbedderStatus: func() models.EmbedderStatus {
+			return models.EmbedderStatus{
+				Running:         true,
+				ActiveChannel:   &activeCh,
+				GPUWorkerStatus: "ok",
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	call := func(target string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, target, nil)
+		req.RemoteAddr = "172.31.0.2:43210"
+		req.Header.Set("Authorization", "Bearer secret-admin-token-123456")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Manifest advertises users, settings, stats capabilities and stats endpoint.
+	recM := call("/admin/v1/manifest")
+	if recM.Code != http.StatusOK {
+		t.Fatalf("manifest failed: %d %s", recM.Code, recM.Body.String())
+	}
+	var man struct {
+		Capabilities []string          `json:"capabilities"`
+		Endpoints    map[string]string `json:"endpoints"`
+	}
+	if err := json.Unmarshal(recM.Body.Bytes(), &man); err != nil {
+		t.Fatal(err)
+	}
+	expectedCaps := []string{"users", "settings", "stats"}
+	if !slices.Equal(man.Capabilities, expectedCaps) {
+		t.Fatalf("expected capabilities %v, got %v", expectedCaps, man.Capabilities)
+	}
+	if man.Endpoints["stats"] != "GET /admin/v1/stats" {
+		t.Fatalf("expected endpoints.stats GET /admin/v1/stats, got %q", man.Endpoints["stats"])
+	}
+
+	// GET /admin/v1/stats preserves all legacy fields and adds summary, progress, metrics.
+	recS := call("/admin/v1/stats")
+	if recS.Code != http.StatusOK {
+		t.Fatalf("stats failed: %d %s", recS.Code, recS.Body.String())
+	}
+	bodyStr := recS.Body.String()
+	if strings.Contains(bodyStr, "secret-admin-token-123456") {
+		t.Fatalf("admin token leaked in /admin/v1/stats: %s", bodyStr)
+	}
+
+	var raw map[string]any
+	if err := json.Unmarshal(recS.Body.Bytes(), &raw); err != nil {
+		t.Fatal(err)
+	}
+	for _, legacyKey := range []string{
+		"total_titles", "basic_synced", "details_synced", "reviews_synced", "extras_synced",
+		"related_apps_count", "tags_count", "reviews_count", "achievements_count",
+		"patch_notes_count", "similar_titles_count", "text_embedded",
+		"visual_embedded_titles", "visual_embedded_frames", "audio_embedded",
+		"error_titles", "runtime_settings", "crawler", "embedder",
+		"last_429_at", "total_429_count",
+	} {
+		if _, ok := raw[legacyKey]; !ok {
+			t.Fatalf("missing backward-compatible key %q in /admin/v1/stats", legacyKey)
+		}
+	}
+
+	var resp AdminStatsResponse
+	if err := json.Unmarshal(recS.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.TotalTitles != 2000 || resp.BasicSynced != 1700 || resp.VisualEmbeddedFrames != 1234 {
+		t.Fatalf("unexpected legacy stats fields: %+v", resp.CatalogStats)
+	}
+	if resp.Summary != "2000 titles · crawler: running (basic_browse_batch) · embedder: running (text)" {
+		t.Fatalf("unexpected summary: %q", resp.Summary)
+	}
+
+	expectedProgress := []StatsProgressItem{
+		{Label: "Basic Sync (Tags & Summary)", Current: 1700, Total: 2000, Detail: "phase: basic_browse_batch · appid 620"},
+		{Label: "Details (EN/KO & GIFs)", Current: 900, Total: 2000, Detail: ""},
+		{Label: "Reviews & Playtime", Current: 650, Total: 2000, Detail: ""},
+		{Label: "Extras (Similar / Achievements / Deck)", Current: 400, Total: 2000, Detail: ""},
+		{Label: "Text Embedding (bge-m3)", Current: 800, Total: 2000, Detail: ""},
+		{Label: "Visual Embedding (SigLIP 2)", Current: 300, Total: 2000, Detail: "1234 frames"},
+		{Label: "Audio Embedding (CLAP)", Current: 150, Total: 2000, Detail: ""},
+	}
+	if !slices.Equal(resp.Progress, expectedProgress) {
+		t.Fatalf("progress mismatch:\ngot:  %+v\nwant: %+v", resp.Progress, expectedProgress)
+	}
+
+	expectedMetrics := []StatsMetricItem{
+		{Label: "Crawler", Value: "running (basic_browse_batch)"},
+		{Label: "Embedder", Value: "running (text)"},
+		{Label: "GPU Worker", Value: "ok"},
+		{Label: "Tags", Value: "450"},
+		{Label: "Reviews Collected", Value: "18500"},
+		{Label: "Error Titles", Value: "7"},
+		{Label: "429 Backoffs", Value: "3"},
+		{Label: "Last 429", Value: "2026-12-04T01:02:03Z"},
+	}
+	if !slices.Equal(resp.Metrics, expectedMetrics) {
+		t.Fatalf("metrics mismatch:\ngot:  %+v\nwant: %+v", resp.Metrics, expectedMetrics)
+	}
+}
+
+func TestAdminStatsEdgeCasesAndErrors(t *testing.T) {
+	cfg := config.Default()
+	cfg.AdminBindCIDR = "172.31.0.0/24"
+	cfg.AdminAllowCIDR = "172.31.0.2/32"
+	acfg, err := LoadConfig(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Zero totals, nil pointers, stopped/paused states, and negative count clamping.
+	zeroResp := buildAdminStatsResponse(models.CatalogStats{
+		TotalTitles:          0,
+		BasicSynced:          -5,
+		VisualEmbeddedFrames: -1,
+		Crawler:              models.CrawlerStatus{Running: false, Phase: ""},
+		Embedder:             models.EmbedderStatus{Running: false, ActiveChannel: nil, GPUWorkerStatus: ""},
+		Last429At:            nil,
+	})
+	if zeroResp.Summary != "0 titles · crawler: stopped · embedder: stopped" {
+		t.Fatalf("unexpected zero summary: %q", zeroResp.Summary)
+	}
+	if zeroResp.Progress[0].Current != 0 || zeroResp.Progress[0].Total != 0 || zeroResp.Progress[0].Detail != "phase: idle" {
+		t.Fatalf("unexpected zero progress[0]: %+v", zeroResp.Progress[0])
+	}
+	if zeroResp.Progress[5].Detail != "0 frames" {
+		t.Fatalf("unexpected zero visual detail: %q", zeroResp.Progress[5].Detail)
+	}
+	if zeroResp.Metrics[2].Value != "unknown" || zeroResp.Metrics[7].Value != "none" {
+		t.Fatalf("unexpected zero metrics: %+v", zeroResp.Metrics)
+	}
+
+	// Paused worker states.
+	pausedResp := buildAdminStatsResponse(models.CatalogStats{
+		TotalTitles: 10,
+		RuntimeSettings: models.RuntimeSettings{
+			CrawlerEnabled:  false,
+			EmbedderEnabled: false,
+		},
+		Crawler:  models.CrawlerStatus{Running: true, Phase: "paused"},
+		Embedder: models.EmbedderStatus{Running: true, ActiveChannel: nil, GPUWorkerStatus: "gpu_worker_unavailable"},
+	})
+	if pausedResp.Metrics[0].Value != "paused" || pausedResp.Metrics[1].Value != "paused" || pausedResp.Metrics[2].Value != "gpu_worker_unavailable" {
+		t.Fatalf("unexpected paused metrics: %+v", pausedResp.Metrics)
+	}
+
+	// 2. Nil SearchEngine returns 503 cleanly instead of panicking.
+	hNil, err := NewHandler(HandlerDeps{
+		Config:        acfg,
+		SettingsStore: &fakeAdminStore{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqNil := httptest.NewRequest(http.MethodGet, "/admin/v1/stats", nil)
+	reqNil.RemoteAddr = "172.31.0.2:43210"
+	recNil := httptest.NewRecorder()
+	hNil.ServeHTTP(recNil, reqNil)
+	if recNil.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when SearchEngine is nil, got %d", recNil.Code)
+	}
+
+	// 3. SearchEngine error returns 500 without leaking raw error text.
+	hErr, err := NewHandler(HandlerDeps{
+		Config:        acfg,
+		SettingsStore: &fakeAdminStore{},
+		SearchEngine:  &fakeSearchEngine{err: errors.New("db password=supersecret failed")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqErr := httptest.NewRequest(http.MethodGet, "/admin/v1/stats", nil)
+	reqErr.RemoteAddr = "172.31.0.2:43210"
+	recErr := httptest.NewRecorder()
+	hErr.ServeHTTP(recErr, reqErr)
+	if recErr.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 on stats error, got %d", recErr.Code)
+	}
+	if strings.Contains(recErr.Body.String(), "supersecret") {
+		t.Fatalf("internal error leaked in /admin/v1/stats response: %s", recErr.Body.String())
 	}
 }

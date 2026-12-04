@@ -14,6 +14,7 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+	"time"
 
 	"steam.cubus.sh/internal/config"
 	"steam.cubus.sh/internal/db"
@@ -259,7 +260,7 @@ func NewHandler(deps HandlerDeps) (http.Handler, error) {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"service":      "steam",
 			"version":      AppVersion,
-			"capabilities": []string{"users", "settings"},
+			"capabilities": []string{"users", "settings", "stats"},
 			"user_capabilities": map[string]bool{
 				"approve": true,
 				"deny":    true,
@@ -374,6 +375,10 @@ func NewHandler(deps HandlerDeps) (http.Handler, error) {
 	})
 
 	mux.HandleFunc("GET /admin/v1/stats", func(w http.ResponseWriter, r *http.Request) {
+		if deps.SearchEngine == nil {
+			writeAdminError(w, http.StatusServiceUnavailable, "search engine not configured")
+			return
+		}
 		cs := models.CrawlerStatus{Phase: "idle"}
 		if deps.GetCrawlerStatus != nil {
 			cs = deps.GetCrawlerStatus()
@@ -388,7 +393,7 @@ func NewHandler(deps HandlerDeps) (http.Handler, error) {
 			writeAdminError(w, http.StatusInternalServerError, "internal server error")
 			return
 		}
-		writeJSON(w, http.StatusOK, stats)
+		writeJSON(w, http.StatusOK, buildAdminStatsResponse(stats))
 	})
 
 	return adminGuardMiddleware(mux, deps.Config), nil
@@ -453,6 +458,151 @@ func serializeFlatSettings(rt models.RuntimeSettings) map[string]any {
 		"crawler_enabled":     rt.CrawlerEnabled,
 		"storefront_delay_ms": rt.StorefrontDelayMS,
 		"embedder_enabled":    rt.EmbedderEnabled,
+	}
+}
+
+// StatsProgressItem represents one standardized progress bar entry for GET /admin/v1/stats.
+type StatsProgressItem struct {
+	Label   string `json:"label"`
+	Current int    `json:"current"`
+	Total   int    `json:"total"`
+	Detail  string `json:"detail"`
+}
+
+// StatsMetricItem represents one standardized metric card entry for GET /admin/v1/stats.
+type StatsMetricItem struct {
+	Label string `json:"label"`
+	Value string `json:"value"`
+}
+
+// AdminStatsResponse preserves all existing models.CatalogStats top-level fields while
+// appending the standardized summary, progress, and metrics fields for admin.cubus.sh.
+type AdminStatsResponse struct {
+	models.CatalogStats
+	Summary  string              `json:"summary"`
+	Progress []StatsProgressItem `json:"progress"`
+	Metrics  []StatsMetricItem   `json:"metrics"`
+}
+
+func formatCrawlerState(st models.CatalogStats) string {
+	if !st.Crawler.Running {
+		return "stopped"
+	}
+	phase := strings.TrimSpace(st.Crawler.Phase)
+	if phase == "paused" || phase == "idle" {
+		return phase
+	}
+	if phase == "" {
+		if !st.RuntimeSettings.CrawlerEnabled {
+			return "paused"
+		}
+		return "running"
+	}
+	return fmt.Sprintf("running (%s)", phase)
+}
+
+func formatEmbedderState(st models.CatalogStats) string {
+	if !st.Embedder.Running {
+		return "stopped"
+	}
+	if st.Embedder.ActiveChannel != nil {
+		if ch := strings.TrimSpace(*st.Embedder.ActiveChannel); ch != "" {
+			return fmt.Sprintf("running (%s)", ch)
+		}
+	}
+	if !st.RuntimeSettings.EmbedderEnabled {
+		return "paused"
+	}
+	return "idle"
+}
+
+func buildAdminStatsResponse(st models.CatalogStats) AdminStatsResponse {
+	total := max(0, st.TotalTitles)
+	crawlerState := formatCrawlerState(st)
+	embedderState := formatEmbedderState(st)
+
+	gpuWorkerState := strings.TrimSpace(st.Embedder.GPUWorkerStatus)
+	if gpuWorkerState == "" {
+		gpuWorkerState = "unknown"
+	}
+
+	phase := strings.TrimSpace(st.Crawler.Phase)
+	if phase == "" {
+		phase = "idle"
+	}
+	basicDetail := fmt.Sprintf("phase: %s", phase)
+	if st.Crawler.CurrentAppID != nil && *st.Crawler.CurrentAppID > 0 {
+		basicDetail = fmt.Sprintf("phase: %s · appid %d", phase, *st.Crawler.CurrentAppID)
+	}
+
+	last429 := "none"
+	if st.Last429At != nil && !st.Last429At.IsZero() {
+		last429 = st.Last429At.UTC().Format(time.RFC3339)
+	}
+
+	summary := fmt.Sprintf("%d titles · crawler: %s · embedder: %s", total, crawlerState, embedderState)
+
+	progress := []StatsProgressItem{
+		{
+			Label:   "Basic Sync (Tags & Summary)",
+			Current: max(0, st.BasicSynced),
+			Total:   total,
+			Detail:  basicDetail,
+		},
+		{
+			Label:   "Details (EN/KO & GIFs)",
+			Current: max(0, st.DetailsSynced),
+			Total:   total,
+			Detail:  "",
+		},
+		{
+			Label:   "Reviews & Playtime",
+			Current: max(0, st.ReviewsSynced),
+			Total:   total,
+			Detail:  "",
+		},
+		{
+			Label:   "Extras (Similar / Achievements / Deck)",
+			Current: max(0, st.ExtrasSynced),
+			Total:   total,
+			Detail:  "",
+		},
+		{
+			Label:   "Text Embedding (bge-m3)",
+			Current: max(0, st.TextEmbedded),
+			Total:   total,
+			Detail:  "",
+		},
+		{
+			Label:   "Visual Embedding (SigLIP 2)",
+			Current: max(0, st.VisualEmbeddedTitles),
+			Total:   total,
+			Detail:  fmt.Sprintf("%d frames", max(0, st.VisualEmbeddedFrames)),
+		},
+		{
+			Label:   "Audio Embedding (CLAP)",
+			Current: max(0, st.AudioEmbedded),
+			Total:   total,
+			Detail:  "",
+		},
+	}
+
+	metrics := []StatsMetricItem{
+		{Label: "Crawler", Value: crawlerState},
+		{Label: "Embedder", Value: embedderState},
+		{Label: "GPU Worker", Value: gpuWorkerState},
+		{Label: "Tags", Value: strconv.Itoa(max(0, st.TagsCount))},
+		{Label: "Reviews Collected", Value: strconv.Itoa(max(0, st.ReviewsCount))},
+		{Label: "Error Titles", Value: strconv.Itoa(max(0, st.ErrorTitles))},
+		{Label: "429 Backoffs", Value: strconv.Itoa(max(0, st.Total429Count))},
+		{Label: "Last 429", Value: last429},
+	}
+
+	return AdminStatsResponse{
+		CatalogStats: st,
+		Summary:      summary,
+		Progress:     progress,
+		Metrics:      metrics,
 	}
 }
 
