@@ -820,7 +820,7 @@ func (s *PGStore) SaveBasicBrowseBatch(ctx context.Context, requestedAppIDs []in
 			relDate = &t
 		}
 
-		if _, err := tx.Exec(ctx,
+		cmdTag, err := tx.Exec(ctx,
 			`UPDATE titles
 			 SET name = COALESCE(NULLIF($1, ''), name),
 			     short_description = COALESCE(NULLIF($2, ''), short_description),
@@ -847,8 +847,12 @@ func (s *PGStore) SaveBasicBrowseBatch(ctx context.Context, requestedAppIDs []in
 			p.PriceCents, p.Currency, devsJSON, pubsJSON, p.ReviewScoreDesc,
 			p.ReviewsTotal, p.ReviewsPositive, p.ReviewPositivePct, p.HeaderImageURL,
 			ssJSON, p.MicrotrailerURL, p.TrailerHLSURL, ftsText, p.AppID,
-		); err != nil {
+		)
+		if err != nil {
 			return err
+		}
+		if cmdTag.RowsAffected() == 0 {
+			continue
 		}
 
 		for _, tp := range upd.TagPairs {
