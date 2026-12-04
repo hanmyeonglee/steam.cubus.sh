@@ -458,7 +458,7 @@ func (c *SteamClient) GetAppReviews(ctx context.Context, appid int64, language, 
 func (c *SteamClient) GetMoreLikeThis(ctx context.Context, appid int64, maxResults int) ([]int64, error) {
 	maxResults = max(1, min(maxResults, 50))
 	inputPayload := map[string]any{
-		"appid":        appid,
+		"item_id":      map[string]any{"appid": appid},
 		"context":      map[string]any{"language": "english", "country_code": "US", "steam_realm": 1},
 		"data_request": map[string]any{"include_basic_info": false},
 		"options":      map[string]any{"count": maxResults},
