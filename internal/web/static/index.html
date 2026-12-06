@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>STEAM.CUBUS.SH // NEON MULTIMODAL DISCOVERY DECK</title>
+  <title>STEAM.CUBUS.SH // CYBERNETIC DISCOVERY</title>
   <link rel="stylesheet" href="/static/styles.css">
 </head>
 <body>
@@ -12,55 +12,22 @@
   <header class="site-header">
     <div class="container header-inner">
       <div class="brand-block">
-        <span class="hud-tag mono">SYS // 0x5T3M</span>
-        <a class="brand-title" href="/">STEAM.CUBUS.SH</a>
-        <span class="brand-subtitle">3-CH MULTIMODAL DISCOVERY DECK · 숨은 명작 &amp; 분위기 탐색</span>
+        <a class="brand-title glitch-text" href="/" data-text="STEAM.CUBUS.SH">STEAM.CUBUS.SH</a>
+        <span class="brand-subtitle mono">NEURAL STEAM INDEX</span>
       </div>
       <div class="header-actions">
-        <span id="status-badge" class="status-pill status-idle mono">SYNC // 확인 중...</span>
-        <button id="refresh-stats-btn" type="button" class="btn btn-ghost btn-sm">SYNC STATS</button>
+        <span id="status-badge" class="status-pill status-idle mono">SYNC // ...</span>
       </div>
     </div>
-
-    <section class="indexing-strip" aria-label="Catalog indexing progress">
-      <div class="container indexing-grid">
-        <div class="progress-item progress-cyan">
-          <div class="progress-head">
-            <span class="hud-label">01 // DETAILS 수집</span>
-            <span id="stat-details-text" class="mono">0 / 0</span>
-          </div>
-          <progress id="stat-details-bar" class="progress-bar" value="0" max="100"></progress>
-        </div>
-        <div class="progress-item progress-cyan">
-          <div class="progress-head">
-            <span class="hud-label">02 // TEXT (BGE-M3)</span>
-            <span id="stat-text-text" class="mono">0 / 0</span>
-          </div>
-          <progress id="stat-text-bar" class="progress-bar" value="0" max="100"></progress>
-        </div>
-        <div class="progress-item progress-magenta">
-          <div class="progress-head">
-            <span class="hud-label">03 // VISUAL (SIGLIP 2)</span>
-            <span id="stat-visual-text" class="mono">0 / 0</span>
-          </div>
-          <progress id="stat-visual-bar" class="progress-bar" value="0" max="100"></progress>
-        </div>
-        <div class="progress-item progress-yellow">
-          <div class="progress-head">
-            <span class="hud-label">04 // AUDIO (CLAP)</span>
-            <span id="stat-audio-text" class="mono">0 / 0</span>
-          </div>
-          <progress id="stat-audio-bar" class="progress-bar" value="0" max="100"></progress>
-        </div>
-      </div>
-    </section>
   </header>
 
   <main class="container main-layout">
-    <section class="search-panel" aria-label="Search and filters">
+    <section class="search-panel" aria-label="Neural query deck">
+      <div class="scanline-beam" aria-hidden="true"></div>
+
       <div class="panel-hud-bar">
-        <span class="hud-kicker mono">[01 // NEURAL QUERY DECK]</span>
-        <span class="hud-meta mono">VECTOR: HALFVEC · FUSION: RRF · LOCAL CUDA</span>
+        <span class="hud-kicker mono">QUERY_DECK // 0x01</span>
+        <span class="hud-meta mono">BGE-M3 · SIGLIP 2 · CLAP</span>
       </div>
 
       <form id="search-form" class="search-form">
@@ -74,19 +41,21 @@
               type="search"
               class="search-input"
               maxlength="500"
-              placeholder="자연어 쿼리 입력 — 예: 비 오는 밤 우울한 분위기의 2D 픽셀아트 탐험 / 역전재판 같은 추리"
+              placeholder="예: 역전재판 같은 추리게임 / 그림이 쫀득하고 설레는 느낌 / cozy pixel roguelike"
               autocomplete="off"
             >
           </div>
           <button id="toggle-multimodal-btn" type="button" class="btn btn-secondary" aria-expanded="false" aria-controls="multimodal-panel">
             VISUAL / AUDIO
           </button>
-          <button id="search-submit-btn" type="submit" class="btn btn-primary">EXECUTE 검색</button>
+          <button id="search-submit-btn" type="submit" class="cybr-btn" data-text="SEARCH">
+            SEARCH<span class="cybr-btn__tag mono" aria-hidden="true">R25</span>
+          </button>
         </div>
 
         <div id="multimodal-panel" class="multimodal-panel is-hidden">
           <div class="field-group field-visual">
-            <label for="visual-query" class="field-label">VISUAL CH // SIGLIP 2 아트 스타일 · 색감 · 질감</label>
+            <label for="visual-query" class="field-label">VISUAL // 아트 스타일 · 색감 · 질감</label>
             <input
               id="visual-query"
               name="visual_query"
@@ -97,7 +66,7 @@
             >
           </div>
           <div class="field-group field-audio">
-            <label for="audio-query" class="field-label">AUDIO CH // CLAP 음악 · 사운드트랙 · 분위기</label>
+            <label for="audio-query" class="field-label">AUDIO // 음악 · 사운드트랙 분위기</label>
             <input
               id="audio-query"
               name="audio_query"
@@ -108,97 +77,20 @@
             >
           </div>
         </div>
-
-        <div class="filters-box">
-          <div class="filters-header">
-            <span class="filters-title mono">[02 // FILTER MATRIX &amp; HIDDEN GEM PARAMETERS]</span>
-            <div class="filters-header-actions">
-              <button id="hidden-gem-preset-btn" type="button" class="btn btn-yellow btn-xs">★ 숨은 명작 프리셋 (리뷰 20~1500, 85%+)</button>
-              <button id="reset-filters-btn" type="button" class="btn btn-ghost btn-xs">RESET</button>
-            </div>
-          </div>
-
-          <div class="toggle-grid">
-            <label class="check-pill">
-              <input id="filter-korean-sub" type="checkbox">
-              <span>한국어 자막</span>
-            </label>
-            <label class="check-pill">
-              <input id="filter-korean-audio" type="checkbox">
-              <span>한국어 음성</span>
-            </label>
-            <label class="check-pill">
-              <input id="filter-is-free" type="checkbox">
-              <span>무료 게임만</span>
-            </label>
-            <label class="check-pill">
-              <input id="filter-deck-verified" type="checkbox">
-              <span>Steam Deck 완벽 호환</span>
-            </label>
-            <label class="check-pill">
-              <input id="filter-has-demo" type="checkbox">
-              <span>체험판(Demo) 있음</span>
-            </label>
-            <label class="check-pill">
-              <input id="filter-has-ost" type="checkbox">
-              <span>OST 있음</span>
-            </label>
-            <label class="check-pill">
-              <input id="filter-exclude-ea" type="checkbox">
-              <span>얼리 액세스 제외</span>
-            </label>
-            <label class="check-pill">
-              <input id="filter-exclude-soon" type="checkbox">
-              <span>출시 예정 제외</span>
-            </label>
-          </div>
-
-          <div class="numeric-filters-grid">
-            <div class="field-group">
-              <label for="filter-tags" class="field-label">TAGS (쉼표 구분)</label>
-              <input id="filter-tags" type="text" class="text-input" placeholder="Roguelike, Metroidvania, 인디">
-            </div>
-            <div class="field-group">
-              <label for="filter-max-price" class="field-label">MAX PRICE ($ USD)</label>
-              <input id="filter-max-price" type="number" class="text-input" min="0" step="0.5" placeholder="예: 20">
-            </div>
-            <div class="field-group">
-              <label for="filter-min-positive" class="field-label">MIN POSITIVE (%)</label>
-              <input id="filter-min-positive" type="number" class="text-input" min="0" max="100" step="1" placeholder="예: 85">
-            </div>
-            <div class="field-group">
-              <label for="filter-min-playtime" class="field-label">MIN PLAYTIME (H)</label>
-              <input id="filter-min-playtime" type="number" class="text-input" min="0" step="0.5" placeholder="예: 2">
-            </div>
-            <div class="field-group">
-              <label for="filter-max-playtime" class="field-label">MAX PLAYTIME (H)</label>
-              <input id="filter-max-playtime" type="number" class="text-input" min="0" step="0.5" placeholder="예: 25">
-            </div>
-            <div class="field-group">
-              <label for="filter-min-reviews" class="field-label">MIN REVIEWS</label>
-              <input id="filter-min-reviews" type="number" class="text-input" min="0" step="10" placeholder="예: 20">
-            </div>
-            <div class="field-group">
-              <label for="filter-max-reviews" class="field-label">MAX REVIEWS (GEM)</label>
-              <input id="filter-max-reviews" type="number" class="text-input" min="0" step="10" placeholder="예: 1500">
-            </div>
-          </div>
-        </div>
       </form>
     </section>
 
     <section id="similar-banner" class="similar-banner is-hidden" aria-live="polite">
       <div class="similar-banner-text">
-        <span class="badge badge-accent">VECTOR LINK // 유사 게임</span>
+        <span class="badge badge-accent">VECTOR LINK</span>
         <span id="similar-seed-label" class="mono"></span>
       </div>
-      <button id="exit-similar-btn" type="button" class="btn btn-secondary btn-sm">검색 결과로 복귀</button>
+      <button id="exit-similar-btn" type="button" class="btn btn-secondary btn-sm">검색 결과로</button>
     </section>
 
     <section class="results-meta" aria-live="polite">
       <div class="results-meta-left">
-        <span class="hud-kicker mono">[03 // STREAM]</span>
-        <span id="results-summary" class="results-summary">검색어를 입력하거나 필터를 선택해 탐색을 시작하세요.</span>
+        <span id="results-summary" class="results-summary mono">READY // 검색어를 입력하세요</span>
         <div id="active-channels" class="channel-pills"></div>
       </div>
       <div class="pagination-controls">
@@ -214,7 +106,7 @@
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <span class="mono">STEAM.CUBUS.SH // 100% LOCAL 3-CH MULTIMODAL INDEX [BGE-M3 · SIGLIP 2 · CLAP]</span>
+      <span class="mono">STEAM.CUBUS.SH // 3-CH MULTIMODAL INDEX</span>
       <span id="footer-stats-summary" class="mono"></span>
     </div>
   </footer>
@@ -223,7 +115,7 @@
     <div class="modal-shell">
       <div class="modal-header">
         <div>
-          <span class="hud-kicker mono">DOSSIER // TITLE TELEMETRY</span>
+          <span class="hud-kicker mono">DOSSIER // TITLE</span>
           <h2 id="detail-title" class="modal-title">Title Details</h2>
           <p id="detail-subtitle" class="modal-subtitle"></p>
         </div>
