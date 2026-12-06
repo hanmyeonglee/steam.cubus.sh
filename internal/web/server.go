@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"container/list"
 	"context"
+	"crypto/sha256"
 	"embed"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -287,9 +289,24 @@ func NewHandler(deps Deps) http.Handler {
 
 	mux := http.NewServeMux()
 
-	// Embedded static UI
+	// Embedded static UI with content-hash cache busting so Cloudflare/browser caches
+	// never serve stale app.js/styles.css against a newly deployed index.html.
 	subStatic, _ := fs.Sub(staticFS, "static")
+	assetVersion := func(name string) string {
+		b, err := fs.ReadFile(subStatic, name)
+		if err != nil || len(b) == 0 {
+			return "0"
+		}
+		sum := sha256.Sum256(b)
+		return hex.EncodeToString(sum[:6])
+	}
+	cssVer := assetVersion("styles.css")
+	jsVer := assetVersion("app.js")
 	indexHTML, _ := fs.ReadFile(subStatic, "index.html")
+	if len(indexHTML) > 0 {
+		indexHTML = bytes.ReplaceAll(indexHTML, []byte(`href="/static/styles.css"`), []byte(`href="/static/styles.css?v=`+cssVer+`"`))
+		indexHTML = bytes.ReplaceAll(indexHTML, []byte(`src="/static/app.js"`), []byte(`src="/static/app.js?v=`+jsVer+`"`))
+	}
 	fileSrv := http.StripPrefix("/static/", http.FileServer(http.FS(subStatic)))
 
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
@@ -302,7 +319,14 @@ func NewHandler(deps Deps) http.Handler {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(indexHTML)
 	})
-	mux.Handle("GET /static/", fileSrv)
+	mux.HandleFunc("GET /static/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("v") != "" {
+			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		} else {
+			w.Header().Set("Cache-Control", "no-cache")
+		}
+		fileSrv.ServeHTTP(w, r)
+	})
 
 	// Healthcheck (exempt direct loopback Docker healthchecks from rate limiting).
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
