@@ -130,6 +130,63 @@ func TestBuildHybridSearchSQLUnfilteredSkipsFilterCTE(t *testing.T) {
 	}
 }
 
+func TestBuildHybridSearchSQLFilteredModes(t *testing.T) {
+	bTrue := true
+	// Broad filtered query must mark filtered_titles AS NOT MATERIALIZED so PG inlines into HNSW scans.
+	sqlBroad, _, channelsBroad, err := BuildHybridSearchSQL(HybridSQLParams{
+		TextQuery:        "roguelike",
+		TextVecLiteral:   "[0.1,0.2]",
+		VisualVecLiteral: "[0.3,0.4]",
+		Filters:          &models.SearchFilters{HasKoreanSubtitles: &bTrue},
+		Limit:            10,
+	})
+	if err != nil {
+		t.Fatalf("broad filtered SQL failed: %v", err)
+	}
+	if len(channelsBroad) != 3 {
+		t.Fatalf("expected 3 channels, got %v", channelsBroad)
+	}
+	if !strings.Contains(sqlBroad, "filtered_titles AS NOT MATERIALIZED (") {
+		t.Fatalf("broad filtered SQL must use NOT MATERIALIZED CTE: %s", sqlBroad)
+	}
+
+	// Selective exact-ID query must bypass filtered_titles/HNSW and use ANY($1::bigint[]) with + 0 exact sort.
+	sqlExact, exactParams, channelsExact, err := BuildHybridSearchSQL(HybridSQLParams{
+		TextQuery:        "rugby",
+		TextVecLiteral:   "[0.1,0.2]",
+		VisualVecLiteral: "[0.3,0.4]",
+		AudioVecLiteral:  "[0.5,0.6]",
+		Filters:          &models.SearchFilters{HasKoreanSubtitles: &bTrue},
+		FilteredAppIDs:   []int64{10, 20, 30},
+		Limit:            10,
+	})
+	if err != nil {
+		t.Fatalf("exact filtered SQL failed: %v", err)
+	}
+	if len(channelsExact) != 4 {
+		t.Fatalf("expected 4 channels, got %v", channelsExact)
+	}
+	if strings.Contains(sqlExact, "filtered_titles") {
+		t.Fatalf("exact ID SQL must not emit filtered_titles CTE: %s", sqlExact)
+	}
+	if !strings.Contains(sqlExact, "e.appid = ANY($1::bigint[])") ||
+		!strings.Contains(sqlExact, "v.appid = ANY($1::bigint[])") ||
+		!strings.Contains(sqlExact, "a.appid = ANY($1::bigint[])") ||
+		!strings.Contains(sqlExact, "t.appid = ANY($1::bigint[])") {
+		t.Fatalf("exact ID SQL must bind $1::bigint[] across all channels: %s", sqlExact)
+	}
+	if !strings.Contains(sqlExact, "+ 0 ASC") {
+		t.Fatalf("exact ID SQL must force exact cosine sort instead of HNSW scan: %s", sqlExact)
+	}
+	if strings.Contains(sqlExact, "visual_nearest_frames") {
+		t.Fatalf("exact visual SQL should aggregate directly in visual_best without frame limit: %s", sqlExact)
+	}
+	ids, ok := exactParams[0].([]int64)
+	if !ok || len(ids) != 3 || ids[0] != 10 || ids[2] != 30 {
+		t.Fatalf("expected $1 to be exact []int64 IDs, got %#v", exactParams[0])
+	}
+}
+
 func TestVectorCacheLRUAndSingleflight(t *testing.T) {
 	c := newVectorCache(2)
 	k1 := vectorCacheKey{"text", "bge-m3", "q1"}

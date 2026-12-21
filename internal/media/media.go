@@ -327,7 +327,9 @@ func NewFetcher(timeout time.Duration, opts ...FetcherOption) *Fetcher {
 			Proxy:                 nil, // Never bypass SSRF controls via HTTP_PROXY.
 			DisableCompression:    true,
 			ForceAttemptHTTP2:     false,
-			MaxIdleConns:          16,
+			MaxIdleConns:          64,
+			MaxIdleConnsPerHost:   32,
+			MaxConnsPerHost:       32,
 			IdleConnTimeout:       60 * time.Second,
 			TLSHandshakeTimeout:   min(timeout, 10*time.Second),
 			ResponseHeaderTimeout: timeout,

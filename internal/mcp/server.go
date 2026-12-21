@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"steam.cubus.sh/internal/media"
@@ -32,8 +33,9 @@ const (
 	MaxVisualEdgePx               = 1024
 	MaxEncodedImageBytes          = 512 * 1024      // 512 KiB
 	MaxTotalVisualBytes           = 2 * 1024 * 1024 // 2 MiB
-	InspectVisualsTimeout         = 30 * time.Second
-	MaxConcurrentVisualInspections = 4
+	InspectVisualsTimeout          = 15 * time.Second
+	PerImageVisualTimeout          = 6 * time.Second
+	MaxConcurrentVisualInspections = 8
 )
 
 const serverInstructions = "Steam catalog multimodal discovery engine for steam.cubus.sh. " +
@@ -82,9 +84,10 @@ type Deps struct {
 
 // Handler serves JSON-RPC 2.0 Streamable HTTP MCP (2025-03-26) with fail-closed Bearer auth.
 type Handler struct {
-	deps      Deps
-	token     []byte
-	visualSem chan struct{}
+	deps        Deps
+	token       []byte
+	visualSem   chan struct{}
+	visualCache *visualCache
 }
 
 func NewHandler(deps Deps) (*Handler, error) {
@@ -93,9 +96,10 @@ func NewHandler(deps Deps) (*Handler, error) {
 		return nil, err
 	}
 	return &Handler{
-		deps:      deps,
-		token:     []byte(validated),
-		visualSem: make(chan struct{}, MaxConcurrentVisualInspections),
+		deps:        deps,
+		token:       []byte(validated),
+		visualSem:   make(chan struct{}, MaxConcurrentVisualInspections),
+		visualCache: newVisualCache(defaultVisualCacheMaxBytes, defaultVisualCacheMaxEntries, defaultVisualCacheTTL),
 	}, nil
 }
 
@@ -330,23 +334,43 @@ func (h *Handler) dispatchTool(ctx context.Context, name string, rawArgs json.Ra
 	if len(bytes.TrimSpace(rawArgs)) == 0 {
 		rawArgs = json.RawMessage("{}")
 	}
+	start := time.Now()
+	var (
+		res   callToolResult
+		attrs []any
+	)
 	switch name {
 	case "search_titles":
-		return h.toolSearchTitles(ctx, rawArgs), nil
+		res, attrs = h.toolSearchTitles(ctx, rawArgs)
 	case "find_similar_titles":
-		return h.toolFindSimilarTitles(ctx, rawArgs), nil
+		res, attrs = h.toolFindSimilarTitles(ctx, rawArgs)
 	case "get_title_details":
-		return h.toolGetTitleDetails(ctx, rawArgs), nil
+		res, attrs = h.toolGetTitleDetails(ctx, rawArgs)
 	case "inspect_title_visuals":
-		return h.toolInspectTitleVisuals(ctx, rawArgs), nil
+		res, attrs = h.toolInspectTitleVisuals(ctx, rawArgs)
 	case "get_catalog_stats":
-		return h.toolGetCatalogStats(ctx), nil
+		res, attrs = h.toolGetCatalogStats(ctx)
 	default:
 		return callToolResult{}, &rpcError{Code: -32602, Message: fmt.Sprintf("Unknown tool: %s", name)}
 	}
+
+	respBytes := 0
+	for _, b := range res.Content {
+		respBytes += len(b.Text) + len(b.Data)
+	}
+	logArgs := make([]any, 0, 8+len(attrs))
+	logArgs = append(logArgs,
+		"tool", name,
+		"duration_ms", time.Since(start).Milliseconds(),
+		"is_error", res.IsError,
+		"response_bytes", respBytes,
+	)
+	logArgs = append(logArgs, attrs...)
+	slog.Info("mcp tool call", logArgs...)
+	return res, nil
 }
 
-func (h *Handler) toolSearchTitles(ctx context.Context, rawArgs json.RawMessage) callToolResult {
+func (h *Handler) toolSearchTitles(ctx context.Context, rawArgs json.RawMessage) (callToolResult, []any) {
 	var args struct {
 		TextQuery          string   `json:"text_query"`
 		VisualQuery        string   `json:"visual_query"`
@@ -374,21 +398,21 @@ func (h *Handler) toolSearchTitles(ctx context.Context, rawArgs json.RawMessage)
 	dec := json.NewDecoder(bytes.NewReader(rawArgs))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&args); err != nil {
-		return toolError(fmt.Sprintf("invalid search_titles arguments: %v", err))
+		return toolError(fmt.Sprintf("invalid search_titles arguments: %v", err)), nil
 	}
 
 	var relAfter, relBefore *models.DateOnly
 	if strings.TrimSpace(args.ReleaseAfter) != "" {
 		d, err := models.ParseDateOnly(args.ReleaseAfter)
 		if err != nil {
-			return toolError("release_after " + err.Error())
+			return toolError("release_after " + err.Error()), nil
 		}
 		relAfter = &d
 	}
 	if strings.TrimSpace(args.ReleaseBefore) != "" {
 		d, err := models.ParseDateOnly(args.ReleaseBefore)
 		if err != nil {
-			return toolError("release_before " + err.Error())
+			return toolError("release_before " + err.Error()), nil
 		}
 		relBefore = &d
 	}
@@ -413,7 +437,7 @@ func (h *Handler) toolSearchTitles(ctx context.Context, rawArgs json.RawMessage)
 		ExcludeComingSoon:  args.ExcludeComingSoon,
 	}
 	if err := filters.NormalizeAndValidate(); err != nil {
-		return toolError(err.Error())
+		return toolError(err.Error()), nil
 	}
 
 	limit := 20
@@ -425,7 +449,8 @@ func (h *Handler) toolSearchTitles(ctx context.Context, rawArgs json.RawMessage)
 		offset = max(0, min(*args.Offset, search.MaxSearchOffset))
 	}
 
-	res, err := h.deps.SearchEngine.SearchTitles(ctx, search.SearchParams{
+	trace := &search.SearchTrace{}
+	res, err := h.deps.SearchEngine.SearchTitles(search.WithSearchTrace(ctx, trace), search.SearchParams{
 		TextQuery:   trimQuery(args.TextQuery),
 		VisualQuery: trimQuery(args.VisualQuery),
 		AudioQuery:  trimQuery(args.AudioQuery),
@@ -435,12 +460,22 @@ func (h *Handler) toolSearchTitles(ctx context.Context, rawArgs json.RawMessage)
 	})
 	if err != nil {
 		slog.Error("MCP search_titles failed", "err", err)
-		return toolError("search_titles failed")
+		return toolError("search_titles failed"), []any{"filter_mode", trace.FilterMode, "gpu_ms", trace.GPUMS, "probe_ms", trace.ProbeMS, "db_ms", trace.DBMS}
 	}
-	return jsonTextResult(res)
+	return jsonTextResult(res), []any{
+		"channels", strings.Join(res.ActiveChannels, ","),
+		"filter_mode", trace.FilterMode,
+		"filter_hits", trace.FilterHits,
+		"gpu_ms", trace.GPUMS,
+		"probe_ms", trace.ProbeMS,
+		"db_ms", trace.DBMS,
+		"hits", len(res.Hits),
+		"total", res.Total,
+		"warnings", len(res.Warnings),
+	}
 }
 
-func (h *Handler) toolFindSimilarTitles(ctx context.Context, rawArgs json.RawMessage) callToolResult {
+func (h *Handler) toolFindSimilarTitles(ctx context.Context, rawArgs json.RawMessage) (callToolResult, []any) {
 	var args struct {
 		AppIDOrTitle      any      `json:"appid_or_title"`
 		Channels          []string `json:"channels"`
@@ -451,11 +486,11 @@ func (h *Handler) toolFindSimilarTitles(ctx context.Context, rawArgs json.RawMes
 	dec.UseNumber()
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&args); err != nil {
-		return toolError(fmt.Sprintf("invalid find_similar_titles arguments: %v", err))
+		return toolError(fmt.Sprintf("invalid find_similar_titles arguments: %v", err)), nil
 	}
 	seedQuery, err := validateAppIDOrTitle(args.AppIDOrTitle)
 	if err != nil {
-		return toolError(err.Error())
+		return toolError(err.Error()), nil
 	}
 	channels := args.Channels
 	if channels == nil {
@@ -473,23 +508,28 @@ func (h *Handler) toolFindSimilarTitles(ctx context.Context, rawArgs json.RawMes
 	res, err := h.deps.SearchEngine.FindSimilarTitles(ctx, seedQuery, channels, includeValve, limit)
 	if err != nil {
 		slog.Error("MCP find_similar_titles failed", "err", err)
-		return toolError("find_similar_titles failed")
+		return toolError("find_similar_titles failed"), nil
 	}
 	if res == nil {
 		return jsonTextResult(map[string]any{
 			"found": false,
 			"query": seedQuery,
 			"error": "Seed title not found in catalog.",
-		})
+		}), []any{"found", false}
 	}
 	b, _ := json.Marshal(res)
 	var m map[string]any
 	_ = json.Unmarshal(b, &m)
 	m["found"] = true
-	return jsonTextResult(m)
+	return jsonTextResult(m), []any{
+		"found", true,
+		"seed_appid", res.SeedTitle.AppID,
+		"channels", strings.Join(res.ActiveChannels, ","),
+		"hits", len(res.Hits),
+	}
 }
 
-func (h *Handler) toolGetTitleDetails(ctx context.Context, rawArgs json.RawMessage) callToolResult {
+func (h *Handler) toolGetTitleDetails(ctx context.Context, rawArgs json.RawMessage) (callToolResult, []any) {
 	var args struct {
 		AppID any `json:"appid"`
 	}
@@ -497,33 +537,33 @@ func (h *Handler) toolGetTitleDetails(ctx context.Context, rawArgs json.RawMessa
 	dec.UseNumber()
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&args); err != nil {
-		return toolError(fmt.Sprintf("invalid get_title_details arguments: %v", err))
+		return toolError(fmt.Sprintf("invalid get_title_details arguments: %v", err)), nil
 	}
 	appid, err := validateAppID(args.AppID)
 	if err != nil {
-		return toolError(err.Error())
+		return toolError(err.Error()), nil
 	}
 
 	details, err := h.deps.SearchEngine.GetTitleDetails(ctx, appid)
 	if err != nil {
 		slog.Error("MCP get_title_details failed", "err", err)
-		return toolError("get_title_details failed")
+		return toolError("get_title_details failed"), []any{"appid", appid}
 	}
 	if details == nil {
 		return jsonTextResult(map[string]any{
 			"found": false,
 			"appid": appid,
 			"error": "Title not found in catalog.",
-		})
+		}), []any{"appid", appid, "found", false}
 	}
 	b, _ := json.Marshal(details)
 	var m map[string]any
 	_ = json.Unmarshal(b, &m)
 	m["found"] = true
-	return jsonTextResult(m)
+	return jsonTextResult(m), []any{"appid", appid, "found", true}
 }
 
-func (h *Handler) toolInspectTitleVisuals(ctx context.Context, rawArgs json.RawMessage) callToolResult {
+func (h *Handler) toolInspectTitleVisuals(ctx context.Context, rawArgs json.RawMessage) (callToolResult, []any) {
 	var args struct {
 		AppID     any  `json:"appid"`
 		MaxImages *int `json:"max_images"`
@@ -532,11 +572,11 @@ func (h *Handler) toolInspectTitleVisuals(ctx context.Context, rawArgs json.RawM
 	dec.UseNumber()
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&args); err != nil {
-		return toolError(fmt.Sprintf("invalid inspect_title_visuals arguments: %v", err))
+		return toolError(fmt.Sprintf("invalid inspect_title_visuals arguments: %v", err)), nil
 	}
 	appid, err := validateAppID(args.AppID)
 	if err != nil {
-		return toolError(err.Error())
+		return toolError(err.Error()), nil
 	}
 	maxImgs := 4
 	if args.MaxImages != nil {
@@ -546,7 +586,7 @@ func (h *Handler) toolInspectTitleVisuals(ctx context.Context, rawArgs json.RawM
 	assets, err := h.deps.SearchEngine.GetTitleVisualURLs(ctx, appid, maxImgs)
 	if err != nil {
 		slog.Error("MCP inspect_title_visuals DB lookup failed", "err", err)
-		return toolError("failed to lookup visual assets")
+		return toolError("failed to lookup visual assets"), []any{"appid", appid}
 	}
 	if len(assets) == 0 {
 		return jsonTextResult(map[string]any{
@@ -554,39 +594,105 @@ func (h *Handler) toolInspectTitleVisuals(ctx context.Context, rawArgs json.RawM
 			"found":           false,
 			"images_returned": 0,
 			"message":         "No verified Steam CDN visual assets found for this appid.",
-		})
+		}), []any{"appid", appid, "assets", 0, "images", 0}
 	}
 
-	inspectCtx, cancel := context.WithTimeout(ctx, InspectVisualsTimeout)
-	defer cancel()
+	type assetOutcome struct {
+		prep      media.PreparedImage
+		fromCache bool
+		err       error
+		timedOut  bool
+	}
+	outcomes := make([]assetOutcome, len(assets))
+	uncachedIdx := make([]int, 0, len(assets))
+	for i, asset := range assets {
+		if h.visualCache != nil {
+			if cached, ok := h.visualCache.get(asset.URL); ok {
+				outcomes[i] = assetOutcome{prep: cached, fromCache: true}
+				continue
+			}
+		}
+		uncachedIdx = append(uncachedIdx, i)
+	}
 
-	// Acquire bounded concurrency semaphore.
-	select {
-	case h.visualSem <- struct{}{}:
-		defer func() { <-h.visualSem }()
-	case <-inspectCtx.Done():
-		return toolError("visual inspection queue timeout")
+	var cdnMS int64
+	if len(uncachedIdx) > 0 {
+		if h.deps.MediaFetcher == nil {
+			return toolError("visual media fetcher unavailable"), []any{"appid", appid, "assets", len(assets)}
+		}
+		inspectCtx, cancel := context.WithTimeout(ctx, InspectVisualsTimeout)
+		defer cancel()
+
+		// Acquire bounded concurrency semaphore only when external CDN fetches are required.
+		select {
+		case h.visualSem <- struct{}{}:
+			defer func() { <-h.visualSem }()
+		case <-inspectCtx.Done():
+			if ctx.Err() != nil {
+				return toolError("visual inspection cancelled"), []any{"appid", appid, "assets", len(assets), "cancelled", true}
+			}
+			return toolError("visual inspection queue timeout"), []any{"appid", appid, "assets", len(assets), "queue_timeout", true}
+		}
+
+		cdnStart := time.Now()
+		var wg sync.WaitGroup
+		for _, idx := range uncachedIdx {
+			wg.Add(1)
+			go func(i int, asset models.VisualAsset) {
+				defer wg.Done()
+				defer func() {
+					if r := recover(); r != nil {
+						slog.Error("MCP inspect_title_visuals worker panicked", "appid", appid, "panic", r)
+						outcomes[i] = assetOutcome{err: errors.New("visual processing panicked")}
+					}
+				}()
+				assetCtx, assetCancel := context.WithTimeout(inspectCtx, PerImageVisualTimeout)
+				defer assetCancel()
+
+				compute := func(c context.Context) (media.PreparedImage, error) {
+					rawBytes, _, fetchErr := h.deps.MediaFetcher.FetchBytes(c, asset.URL, MaxVisualDownloadBytes)
+					if fetchErr != nil {
+						return media.PreparedImage{}, fetchErr
+					}
+					return media.PrepareVisualImage(rawBytes, MaxVisualEdgePx, MaxEncodedImageBytes)
+				}
+
+				var (
+					prep      media.PreparedImage
+					fromCache bool
+					fetchErr  error
+				)
+				if h.visualCache != nil {
+					prep, fromCache, fetchErr = h.visualCache.getOrCompute(assetCtx, asset.URL, compute)
+				} else {
+					prep, fetchErr = compute(assetCtx)
+				}
+				outcomes[i] = assetOutcome{
+					prep:      prep,
+					fromCache: fromCache,
+					err:       fetchErr,
+					timedOut:  fetchErr != nil && (errors.Is(fetchErr, context.DeadlineExceeded) || assetCtx.Err() != nil),
+				}
+			}(idx, assets[idx])
+		}
+		wg.Wait()
+		cdnMS = time.Since(cdnStart).Milliseconds()
 	}
 
 	imageBlocks := make([]contentBlock, 0, len(assets))
 	includedMeta := make([]map[string]any, 0, len(assets))
 	skippedMeta := make([]map[string]string, 0)
 	totalEncoded := 0
+	cacheHits := 0
 
-	for _, asset := range assets {
-		if totalEncoded >= MaxTotalVisualBytes {
-			skippedMeta = append(skippedMeta, map[string]string{"kind": asset.Kind, "url": asset.URL, "reason": "payload_budget_exceeded"})
-			continue
+	for i, asset := range assets {
+		out := outcomes[i]
+		if out.fromCache {
+			cacheHits++
 		}
-		if inspectCtx.Err() != nil {
-			skippedMeta = append(skippedMeta, map[string]string{"kind": asset.Kind, "url": asset.URL, "reason": "inspection_timeout"})
-			continue
-		}
-
-		rawBytes, _, fetchErr := h.deps.MediaFetcher.FetchBytes(inspectCtx, asset.URL, MaxVisualDownloadBytes)
-		if fetchErr != nil {
-			reason := fetchErr.Error()
-			if inspectCtx.Err() != nil {
+		if out.err != nil {
+			reason := out.err.Error()
+			if out.timedOut {
 				reason = "inspection_timeout"
 			} else if len(reason) > 180 {
 				reason = reason[:180]
@@ -594,35 +700,24 @@ func (h *Handler) toolInspectTitleVisuals(ctx context.Context, rawArgs json.RawM
 			skippedMeta = append(skippedMeta, map[string]string{"kind": asset.Kind, "url": asset.URL, "reason": reason})
 			continue
 		}
-
-		prep, decErr := media.PrepareVisualImage(rawBytes, MaxVisualEdgePx, MaxEncodedImageBytes)
-		if decErr != nil {
-			reason := decErr.Error()
-			if len(reason) > 180 {
-				reason = reason[:180]
-			}
-			skippedMeta = append(skippedMeta, map[string]string{"kind": asset.Kind, "url": asset.URL, "reason": reason})
-			continue
-		}
-
-		if totalEncoded+len(prep.JPEGBytes) > MaxTotalVisualBytes {
+		if totalEncoded >= MaxTotalVisualBytes || totalEncoded+len(out.prep.JPEGBytes) > MaxTotalVisualBytes {
 			skippedMeta = append(skippedMeta, map[string]string{"kind": asset.Kind, "url": asset.URL, "reason": "payload_budget_exceeded"})
 			continue
 		}
 
-		totalEncoded += len(prep.JPEGBytes)
+		totalEncoded += len(out.prep.JPEGBytes)
 		includedMeta = append(includedMeta, map[string]any{
 			"index":           len(imageBlocks),
 			"kind":            asset.Kind,
 			"url":             asset.URL,
-			"width":           prep.Width,
-			"height":          prep.Height,
-			"original_format": prep.OriginalFormat,
-			"encoded_bytes":   len(prep.JPEGBytes),
+			"width":           out.prep.Width,
+			"height":          out.prep.Height,
+			"original_format": out.prep.OriginalFormat,
+			"encoded_bytes":   len(out.prep.JPEGBytes),
 		})
 		imageBlocks = append(imageBlocks, contentBlock{
 			Type:     "image",
-			Data:     base64.StdEncoding.EncodeToString(prep.JPEGBytes),
+			Data:     base64.StdEncoding.EncodeToString(out.prep.JPEGBytes),
 			MimeType: "image/jpeg",
 		})
 	}
@@ -639,10 +734,17 @@ func (h *Handler) toolInspectTitleVisuals(ctx context.Context, rawArgs json.RawM
 	blocks := make([]contentBlock, 0, 1+len(imageBlocks))
 	blocks = append(blocks, contentBlock{Type: "text", Text: string(summaryBytes)})
 	blocks = append(blocks, imageBlocks...)
-	return callToolResult{Content: blocks}
+	return callToolResult{Content: blocks}, []any{
+		"appid", appid,
+		"assets", len(assets),
+		"images", len(imageBlocks),
+		"cache_hits", cacheHits,
+		"skipped", len(skippedMeta),
+		"cdn_ms", cdnMS,
+	}
 }
 
-func (h *Handler) toolGetCatalogStats(ctx context.Context) callToolResult {
+func (h *Handler) toolGetCatalogStats(ctx context.Context) (callToolResult, []any) {
 	cs := models.CrawlerStatus{Phase: "idle"}
 	if h.deps.GetCrawlerStatus != nil {
 		cs = h.deps.GetCrawlerStatus()
@@ -654,9 +756,9 @@ func (h *Handler) toolGetCatalogStats(ctx context.Context) callToolResult {
 	stats, err := h.deps.SearchEngine.GetCatalogStats(ctx, cs, es)
 	if err != nil {
 		slog.Error("MCP get_catalog_stats failed", "err", err)
-		return toolError("get_catalog_stats failed")
+		return toolError("get_catalog_stats failed"), nil
 	}
-	return jsonTextResult(stats)
+	return jsonTextResult(stats), []any{"total_titles", stats.TotalTitles}
 }
 
 func validateAppID(v any) (int64, error) {

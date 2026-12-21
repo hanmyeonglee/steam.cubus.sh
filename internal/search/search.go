@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -26,12 +27,38 @@ import (
 )
 
 const (
-	DefaultRRFK           = 60
-	ChannelCandidateLimit = 200
-	DefaultCandidateLimit = 100
-	MaxSearchLimit        = 100
-	MaxSearchOffset       = 5000
+	DefaultRRFK               = 60
+	ChannelCandidateLimit     = 200
+	DefaultCandidateLimit     = 100
+	MaxSearchLimit            = 100
+	MaxSearchOffset           = 5000
+	ExactFilterProbeThreshold = 4000
 )
+
+// SearchTrace captures optional phase timings attached to a search context for structured logs.
+type SearchTrace struct {
+	FilterMode string // "none", "browse", "exact_empty", "exact", "hnsw"
+	FilterHits int    // >= 0 when filter probe ran, -1 otherwise
+	GPUMS      int64
+	ProbeMS    int64
+	DBMS       int64
+}
+
+type searchTraceKey struct{}
+
+// WithSearchTrace attaches a SearchTrace to ctx so SearchTitles can populate phase timings.
+func WithSearchTrace(ctx context.Context, trace *SearchTrace) context.Context {
+	if trace == nil {
+		return ctx
+	}
+	trace.FilterHits = -1
+	return context.WithValue(ctx, searchTraceKey{}, trace)
+}
+
+func searchTraceFromContext(ctx context.Context) *SearchTrace {
+	t, _ := ctx.Value(searchTraceKey{}).(*SearchTrace)
+	return t
+}
 
 var validAliasRe = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
 
@@ -237,13 +264,14 @@ type HybridSQLParams struct {
 	VisualVecLiteral string
 	AudioVecLiteral  string
 	Filters          *models.SearchFilters
+	FilteredAppIDs   []int64
 	Limit            int
 	Offset           int
 	RRFK             int
 	CandidateLimit   int
 }
 
-// BuildHybridSearchSQL builds the single-SQL hybrid RRF + FTS + HNSW halfvec query.
+// BuildHybridSearchSQL builds the single-SQL hybrid RRF + FTS + HNSW/exact halfvec query.
 func BuildHybridSearchSQL(in HybridSQLParams) (string, []any, []string, error) {
 	if in.RRFK <= 0 {
 		in.RRFK = DefaultRRFK
@@ -252,13 +280,25 @@ func BuildHybridSearchSQL(in HybridSQLParams) (string, []any, []string, error) {
 		in.CandidateLimit = DefaultCandidateLimit
 	}
 
-	filterClauses, params, err := BuildFilterClauses(in.Filters, "t", 1)
-	if err != nil {
-		return "", nil, nil, err
+	useExactIDs := len(in.FilteredAppIDs) > 0
+	var (
+		filterClauses []string
+		params        []any
+		err           error
+		pExactIDs     string
+	)
+	if !useExactIDs {
+		filterClauses, params, err = BuildFilterClauses(in.Filters, "t", 1)
+		if err != nil {
+			return "", nil, nil, err
+		}
 	}
 	nextParam := func(v any) string {
 		params = append(params, v)
 		return fmt.Sprintf("$%d", len(params))
+	}
+	if useExactIDs {
+		pExactIDs = nextParam(in.FilteredAppIDs)
 	}
 
 	hasFilters := len(filterClauses) > 0
@@ -269,8 +309,9 @@ func BuildHybridSearchSQL(in HybridSQLParams) (string, []any, []string, error) {
 
 	activeChannels := make([]string, 0, 4)
 	var ctes []string
-	if hasFilters {
-		ctes = append(ctes, fmt.Sprintf("filtered_titles AS (SELECT t.appid FROM titles t %s)", whereSQL))
+	if hasFilters && !useExactIDs {
+		// Prevent PG 12+ multi-reference CTE auto-materialization from defeating HNSW index scans.
+		ctes = append(ctes, fmt.Sprintf("filtered_titles AS NOT MATERIALIZED (SELECT t.appid FROM titles t %s)", whereSQL))
 	}
 	var unionParts []string
 
@@ -280,8 +321,15 @@ func BuildHybridSearchSQL(in HybridSQLParams) (string, []any, []string, error) {
 		pLike := nextParam(EscapeLike(in.TextQuery))
 		pCand := nextParam(in.CandidateLimit)
 		joinFilter := ""
-		if hasFilters {
+		exactPred := ""
+		if useExactIDs {
+			exactPred = fmt.Sprintf("t.appid = ANY(%s::bigint[]) AND (", pExactIDs)
+		} else if hasFilters {
 			joinFilter = "JOIN filtered_titles ft ON ft.appid = t.appid"
+		}
+		exactClose := ""
+		if useExactIDs {
+			exactClose = ")"
 		}
 		ctes = append(ctes, fmt.Sprintf(`
 			fts_scored AS (
@@ -293,9 +341,9 @@ func BuildHybridSearchSQL(in HybridSQLParams) (string, []any, []string, error) {
 				       t.reviews_total
 				FROM titles t
 				%s
-				WHERE t.fts @@ websearch_to_tsquery('simple', %s)
+				WHERE %st.fts @@ websearch_to_tsquery('simple', %s)
 				   OR t.name ILIKE %s ESCAPE '\'
-				   OR t.name_ko ILIKE %s ESCAPE '\'
+				   OR t.name_ko ILIKE %s ESCAPE '\'%s
 				ORDER BY score DESC, t.reviews_total DESC, t.appid ASC
 				LIMIT %s
 			),
@@ -305,7 +353,7 @@ func BuildHybridSearchSQL(in HybridSQLParams) (string, []any, []string, error) {
 				FROM fts_scored
 				ORDER BY rnk ASC
 			)
-		`, pQuery, pQuery, pQuery, joinFilter, pQuery, pLike, pLike, pCand))
+		`, pQuery, pQuery, pQuery, joinFilter, exactPred, pQuery, pLike, pLike, exactClose, pCand))
 		unionParts = append(unionParts, "SELECT appid, 'fts' AS channel, rnk FROM fts_ranks")
 	}
 
@@ -313,59 +361,97 @@ func BuildHybridSearchSQL(in HybridSQLParams) (string, []any, []string, error) {
 		activeChannels = append(activeChannels, "text")
 		pVec := nextParam(in.TextVecLiteral)
 		pCand := nextParam(in.CandidateLimit)
-		joinFilter := ""
-		if hasFilters {
-			joinFilter = "JOIN filtered_titles ft ON ft.appid = e.appid"
+		if useExactIDs {
+			ctes = append(ctes, fmt.Sprintf(`
+				text_vec_nearest AS (
+					SELECT e.appid,
+					       (e.embedding <=> %s::halfvec) AS dist
+					FROM title_embeddings_text e
+					WHERE e.appid = ANY(%s::bigint[])
+					ORDER BY (e.embedding <=> %s::halfvec) + 0 ASC, e.appid ASC
+					LIMIT %s
+				),
+				text_vec_ranks AS (
+					SELECT appid,
+					       ROW_NUMBER() OVER (ORDER BY dist ASC, appid ASC) AS rnk
+					FROM text_vec_nearest
+				)
+			`, pVec, pExactIDs, pVec, pCand))
+		} else {
+			joinFilter := ""
+			if hasFilters {
+				joinFilter = "JOIN filtered_titles ft ON ft.appid = e.appid"
+			}
+			ctes = append(ctes, fmt.Sprintf(`
+				text_vec_nearest AS (
+					SELECT e.appid,
+					       (e.embedding <=> %s::halfvec) AS dist
+					FROM title_embeddings_text e
+					%s
+					ORDER BY e.embedding <=> %s::halfvec ASC
+					LIMIT %s
+				),
+				text_vec_ranks AS (
+					SELECT appid,
+					       ROW_NUMBER() OVER (ORDER BY dist ASC, appid ASC) AS rnk
+					FROM text_vec_nearest
+				)
+			`, pVec, joinFilter, pVec, pCand))
 		}
-		ctes = append(ctes, fmt.Sprintf(`
-			text_vec_nearest AS (
-				SELECT e.appid,
-				       (e.embedding <=> %s::halfvec) AS dist
-				FROM title_embeddings_text e
-				%s
-				ORDER BY e.embedding <=> %s::halfvec ASC
-				LIMIT %s
-			),
-			text_vec_ranks AS (
-				SELECT appid,
-				       ROW_NUMBER() OVER (ORDER BY dist ASC, appid ASC) AS rnk
-				FROM text_vec_nearest
-			)
-		`, pVec, joinFilter, pVec, pCand))
 		unionParts = append(unionParts, "SELECT appid, 'text' AS channel, rnk FROM text_vec_ranks")
 	}
 
 	if in.VisualVecLiteral != "" {
 		activeChannels = append(activeChannels, "visual")
 		pVec := nextParam(in.VisualVecLiteral)
-		pFrameLim := nextParam(in.CandidateLimit * 2)
-		pCand := nextParam(in.CandidateLimit)
-		joinFilter := ""
-		if hasFilters {
-			joinFilter = "JOIN filtered_titles ft ON ft.appid = v.appid"
+		if useExactIDs {
+			pCand := nextParam(in.CandidateLimit)
+			ctes = append(ctes, fmt.Sprintf(`
+				visual_best AS (
+					SELECT v.appid,
+					       MIN(v.embedding <=> %s::halfvec) AS best_dist
+					FROM title_embeddings_visual v
+					WHERE v.appid = ANY(%s::bigint[])
+					GROUP BY v.appid
+					ORDER BY best_dist ASC, v.appid ASC
+					LIMIT %s
+				),
+				visual_vec_ranks AS (
+					SELECT appid,
+					       ROW_NUMBER() OVER (ORDER BY best_dist ASC, appid ASC) AS rnk
+					FROM visual_best
+				)
+			`, pVec, pExactIDs, pCand))
+		} else {
+			pFrameLim := nextParam(in.CandidateLimit * 2)
+			pCand := nextParam(in.CandidateLimit)
+			joinFilter := ""
+			if hasFilters {
+				joinFilter = "JOIN filtered_titles ft ON ft.appid = v.appid"
+			}
+			ctes = append(ctes, fmt.Sprintf(`
+				visual_nearest_frames AS (
+					SELECT v.appid,
+					       (v.embedding <=> %s::halfvec) AS dist
+					FROM title_embeddings_visual v
+					%s
+					ORDER BY v.embedding <=> %s::halfvec ASC
+					LIMIT %s
+				),
+				visual_best AS (
+					SELECT appid, MIN(dist) AS best_dist
+					FROM visual_nearest_frames
+					GROUP BY appid
+					ORDER BY best_dist ASC, appid ASC
+					LIMIT %s
+				),
+				visual_vec_ranks AS (
+					SELECT appid,
+					       ROW_NUMBER() OVER (ORDER BY best_dist ASC, appid ASC) AS rnk
+					FROM visual_best
+				)
+			`, pVec, joinFilter, pVec, pFrameLim, pCand))
 		}
-		ctes = append(ctes, fmt.Sprintf(`
-			visual_nearest_frames AS (
-				SELECT v.appid,
-				       (v.embedding <=> %s::halfvec) AS dist
-				FROM title_embeddings_visual v
-				%s
-				ORDER BY v.embedding <=> %s::halfvec ASC
-				LIMIT %s
-			),
-			visual_best AS (
-				SELECT appid, MIN(dist) AS best_dist
-				FROM visual_nearest_frames
-				GROUP BY appid
-				ORDER BY best_dist ASC, appid ASC
-				LIMIT %s
-			),
-			visual_vec_ranks AS (
-				SELECT appid,
-				       ROW_NUMBER() OVER (ORDER BY best_dist ASC, appid ASC) AS rnk
-				FROM visual_best
-			)
-		`, pVec, joinFilter, pVec, pFrameLim, pCand))
 		unionParts = append(unionParts, "SELECT appid, 'visual' AS channel, rnk FROM visual_vec_ranks")
 	}
 
@@ -373,32 +459,50 @@ func BuildHybridSearchSQL(in HybridSQLParams) (string, []any, []string, error) {
 		activeChannels = append(activeChannels, "audio")
 		pVec := nextParam(in.AudioVecLiteral)
 		pCand := nextParam(in.CandidateLimit)
-		joinFilter := ""
-		if hasFilters {
-			joinFilter = "JOIN filtered_titles ft ON ft.appid = a.appid"
+		if useExactIDs {
+			ctes = append(ctes, fmt.Sprintf(`
+				audio_vec_nearest AS (
+					SELECT a.appid,
+					       (a.embedding <=> %s::halfvec) AS dist
+					FROM title_embeddings_audio a
+					WHERE a.appid = ANY(%s::bigint[])
+					ORDER BY (a.embedding <=> %s::halfvec) + 0 ASC, a.appid ASC
+					LIMIT %s
+				),
+				audio_vec_ranks AS (
+					SELECT appid,
+					       ROW_NUMBER() OVER (ORDER BY dist ASC, appid ASC) AS rnk
+					FROM audio_vec_nearest
+				)
+			`, pVec, pExactIDs, pVec, pCand))
+		} else {
+			joinFilter := ""
+			if hasFilters {
+				joinFilter = "JOIN filtered_titles ft ON ft.appid = a.appid"
+			}
+			ctes = append(ctes, fmt.Sprintf(`
+				audio_vec_nearest AS (
+					SELECT a.appid,
+					       (a.embedding <=> %s::halfvec) AS dist
+					FROM title_embeddings_audio a
+					%s
+					ORDER BY a.embedding <=> %s::halfvec ASC
+					LIMIT %s
+				),
+				audio_vec_ranks AS (
+					SELECT appid,
+					       ROW_NUMBER() OVER (ORDER BY dist ASC, appid ASC) AS rnk
+					FROM audio_vec_nearest
+				)
+			`, pVec, joinFilter, pVec, pCand))
 		}
-		ctes = append(ctes, fmt.Sprintf(`
-			audio_vec_nearest AS (
-				SELECT a.appid,
-				       (a.embedding <=> %s::halfvec) AS dist
-				FROM title_embeddings_audio a
-				%s
-				ORDER BY a.embedding <=> %s::halfvec ASC
-				LIMIT %s
-			),
-			audio_vec_ranks AS (
-				SELECT appid,
-				       ROW_NUMBER() OVER (ORDER BY dist ASC, appid ASC) AS rnk
-				FROM audio_vec_nearest
-			)
-		`, pVec, joinFilter, pVec, pCand))
 		unionParts = append(unionParts, "SELECT appid, 'audio' AS channel, rnk FROM audio_vec_ranks")
 	}
 
 	if len(unionParts) == 0 {
 		pLim := nextParam(in.Limit)
 		pOff := nextParam(in.Offset)
-		if !hasFilters {
+		if !hasFilters && !useExactIDs {
 			sql := fmt.Sprintf(`
 				WITH page AS (
 					SELECT t.appid
@@ -418,6 +522,10 @@ func BuildHybridSearchSQL(in HybridSQLParams) (string, []any, []string, error) {
 				ORDER BY t.reviews_total DESC, t.review_positive_pct DESC NULLS LAST, t.appid ASC
 			`, pLim, pOff, titleSummarySelectCols)
 			return sql, params, activeChannels, nil
+		}
+		browseWhere := whereSQL
+		if useExactIDs {
+			browseWhere = fmt.Sprintf("WHERE t.appid = ANY(%s::bigint[])", pExactIDs)
 		}
 		sql := fmt.Sprintf(`
 			WITH filtered_ids AS (
@@ -441,7 +549,7 @@ func BuildHybridSearchSQL(in HybridSQLParams) (string, []any, []string, error) {
 			FROM page p
 			JOIN titles t ON t.appid = p.appid
 			ORDER BY t.reviews_total DESC, t.review_positive_pct DESC NULLS LAST, t.appid ASC
-		`, whereSQL, pLim, pOff, titleSummarySelectCols)
+		`, browseWhere, pLim, pOff, titleSummarySelectCols)
 		return sql, params, activeChannels, nil
 	}
 
@@ -569,7 +677,41 @@ func (s *Service) embedQueryCached(
 	}, compute)
 }
 
+func (s *Service) probeFilteredAppIDs(ctx context.Context, filterClauses []string, filterParams []any, maxRows int) ([]int64, error) {
+	if len(filterClauses) == 0 || maxRows <= 0 {
+		return nil, nil
+	}
+	params := make([]any, len(filterParams)+1)
+	copy(params, filterParams)
+	params[len(filterParams)] = maxRows
+	sql := fmt.Sprintf(
+		"SELECT t.appid FROM titles t WHERE %s LIMIT $%d",
+		strings.Join(filterClauses, " AND "),
+		len(params),
+	)
+	rows, err := s.db.Pool().Query(ctx, sql, params...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	ids := make([]int64, 0, min(maxRows, 256))
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return ids, nil
+}
+
 func (s *Service) SearchTitles(ctx context.Context, params SearchParams) (models.SearchResult, error) {
+	trace := searchTraceFromContext(ctx)
+
 	limit := params.Limit
 	if limit <= 0 {
 		limit = 20
@@ -581,6 +723,12 @@ func (s *Service) SearchTitles(ctx context.Context, params SearchParams) (models
 	vq := strings.TrimSpace(params.VisualQuery)
 	aq := strings.TrimSpace(params.AudioQuery)
 
+	filterClauses, filterParams, err := BuildFilterClauses(params.Filters, "t", 1)
+	if err != nil {
+		return models.SearchResult{}, err
+	}
+	hasFilters := len(filterClauses) > 0
+
 	var textVecLit, visualVecLit, audioVecLit string
 	var warnings []string
 	addWarning := func(w string) {
@@ -590,85 +738,166 @@ func (s *Service) SearchTitles(ctx context.Context, params SearchParams) (models
 	}
 
 	wantsVector := tq != "" || vq != "" || aq != ""
+	var (
+		probedIDs []int64
+		probeErr  error
+		didProbe  bool
+	)
+
 	if wantsVector {
-		if s.gpu == nil || !s.gpu.Available() {
+		gpuAvailable := s.gpu != nil && s.gpu.Available()
+		if !gpuAvailable {
 			addWarning("gpu_worker_unavailable")
 		} else {
-			textModel, visualModel, audioModel := s.gpu.ModelIDs()
+			embedCtx, cancelEmbed := context.WithCancel(ctx)
+			defer cancelEmbed()
+
 			var (
-				wg         sync.WaitGroup
-				textWarn   bool
-				visualWarn bool
-				audioWarn  bool
+				wg           sync.WaitGroup
+				embedWG      sync.WaitGroup
+				gpuElapsed   atomic.Int64
+				probeElapsed atomic.Int64
+				textWarn     bool
+				visualWarn   bool
+				audioWarn    bool
 			)
-			if tq != "" {
+
+			// Run selective-filter probe concurrently with GPU embedding so tight filters use exact scan and empty filters short-circuit.
+			if hasFilters {
+				didProbe = true
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
-					lit, err := s.embedQueryCached(ctx, "text", textModel, tq, db.TextEmbeddingDim, s.gpu.EmbedText)
+					t0 := time.Now()
+					ids, err := s.probeFilteredAppIDs(ctx, filterClauses, filterParams, ExactFilterProbeThreshold+1)
+					probeElapsed.Store(time.Since(t0).Milliseconds())
+					probedIDs = ids
+					probeErr = err
+					if err == nil && len(ids) == 0 {
+						cancelEmbed()
+					}
+				}()
+			}
+
+			gpuStart := time.Now()
+			textModel, visualModel, audioModel := s.gpu.ModelIDs()
+			if tq != "" {
+				embedWG.Add(1)
+				go func() {
+					defer embedWG.Done()
+					lit, err := s.embedQueryCached(embedCtx, "text", textModel, tq, db.TextEmbeddingDim, s.gpu.EmbedText)
 					if err != nil {
-						if ctx.Err() == nil {
+						if embedCtx.Err() == nil {
 							slog.Warn("text vector query degraded to FTS", "err", err)
+							textWarn = true
 						}
-						textWarn = true
 						return
 					}
 					textVecLit = lit
 				}()
 			}
 			if vq != "" {
-				wg.Add(1)
+				embedWG.Add(1)
 				go func() {
-					defer wg.Done()
-					lit, err := s.embedQueryCached(ctx, "visual", visualModel, vq, db.VisualEmbeddingDim, s.gpu.EmbedImageText)
+					defer embedWG.Done()
+					lit, err := s.embedQueryCached(embedCtx, "visual", visualModel, vq, db.VisualEmbeddingDim, s.gpu.EmbedImageText)
 					if err != nil {
-						if ctx.Err() == nil {
+						if embedCtx.Err() == nil {
 							slog.Warn("visual vector query unavailable", "err", err)
+							visualWarn = true
 						}
-						visualWarn = true
 						return
 					}
 					visualVecLit = lit
 				}()
 			}
 			if aq != "" {
-				wg.Add(1)
+				embedWG.Add(1)
 				go func() {
-					defer wg.Done()
-					lit, err := s.embedQueryCached(ctx, "audio", audioModel, aq, db.AudioEmbeddingDim, s.gpu.EmbedAudioText)
+					defer embedWG.Done()
+					lit, err := s.embedQueryCached(embedCtx, "audio", audioModel, aq, db.AudioEmbeddingDim, s.gpu.EmbedAudioText)
 					if err != nil {
-						if ctx.Err() == nil {
+						if embedCtx.Err() == nil {
 							slog.Warn("audio vector query unavailable", "err", err)
+							audioWarn = true
 						}
-						audioWarn = true
 						return
 					}
 					audioVecLit = lit
 				}()
 			}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				embedWG.Wait()
+				gpuElapsed.Store(time.Since(gpuStart).Milliseconds())
+			}()
+
 			wg.Wait()
 			if err := ctx.Err(); err != nil {
 				return models.SearchResult{}, err
 			}
+			if trace != nil {
+				trace.GPUMS = gpuElapsed.Load()
+				trace.ProbeMS = probeElapsed.Load()
+			}
+			if didProbe && probeErr == nil {
+				if trace != nil {
+					trace.FilterHits = len(probedIDs)
+				}
+				if len(probedIDs) == 0 {
+					if trace != nil {
+						trace.FilterMode = "exact_empty"
+					}
+					return models.SearchResult{
+						Hits:           []models.SearchHit{},
+						Total:          0,
+						Limit:          limit,
+						Offset:         offset,
+						ActiveChannels: []string{},
+						Warnings:       warnings,
+					}, nil
+				}
+			}
 			if textWarn || visualWarn || audioWarn {
 				addWarning("gpu_worker_unavailable")
+			}
+			if didProbe && probeErr != nil {
+				slog.Warn("filtered appid probe failed; falling back to HNSW iterative scan", "err", probeErr)
 			}
 		}
 	}
 
-	candidateLimit := max(DefaultCandidateLimit, min(ChannelCandidateLimit, (limit+offset)*2))
-	filterClauses, _, err := BuildFilterClauses(params.Filters, "t", 1)
-	if err != nil {
-		return models.SearchResult{}, err
+	var exactIDs []int64
+	if didProbe && probeErr == nil && len(probedIDs) > 0 && len(probedIDs) <= ExactFilterProbeThreshold {
+		exactIDs = probedIDs
 	}
-	hasFilters := len(filterClauses) > 0
 
+	if trace != nil {
+		switch {
+		case !wantsVector:
+			if hasFilters {
+				trace.FilterMode = "browse"
+			} else {
+				trace.FilterMode = "none"
+			}
+		case len(exactIDs) > 0:
+			trace.FilterMode = "exact"
+		case hasFilters:
+			trace.FilterMode = "hnsw"
+		default:
+			trace.FilterMode = "none"
+		}
+	}
+
+	candidateLimit := max(DefaultCandidateLimit, min(ChannelCandidateLimit, (limit+offset)*2))
 	sqlStr, sqlParams, activeChannels, err := BuildHybridSearchSQL(HybridSQLParams{
 		TextQuery:        tq,
 		TextVecLiteral:   textVecLit,
 		VisualVecLiteral: visualVecLit,
 		AudioVecLiteral:  audioVecLit,
 		Filters:          params.Filters,
+		FilteredAppIDs:   exactIDs,
 		Limit:            limit,
 		Offset:           offset,
 		RRFK:             s.rrfK,
@@ -678,6 +907,12 @@ func (s *Service) SearchTitles(ctx context.Context, params SearchParams) (models
 		return models.SearchResult{}, err
 	}
 
+	dbStart := time.Now()
+	if trace != nil {
+		defer func() {
+			trace.DBMS = time.Since(dbStart).Milliseconds()
+		}()
+	}
 	tx, err := s.db.Pool().BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
 	if err != nil {
 		return models.SearchResult{}, err
@@ -685,7 +920,8 @@ func (s *Service) SearchTitles(ctx context.Context, params SearchParams) (models
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	hasVisual := slices.Contains(activeChannels, "visual")
-	if slices.Contains(activeChannels, "text") || hasVisual || slices.Contains(activeChannels, "audio") {
+	hasVectorChan := slices.Contains(activeChannels, "text") || hasVisual || slices.Contains(activeChannels, "audio")
+	if hasVectorChan && len(exactIDs) == 0 {
 		efSearch := candidateLimit
 		if hasVisual {
 			efSearch = max(efSearch, candidateLimit*2)
@@ -720,6 +956,7 @@ func (s *Service) SearchTitles(ctx context.Context, params SearchParams) (models
 			VisualVecLiteral: visualVecLit,
 			AudioVecLiteral:  audioVecLit,
 			Filters:          params.Filters,
+			FilteredAppIDs:   exactIDs,
 			Limit:            1,
 			Offset:           0,
 			RRFK:             s.rrfK,

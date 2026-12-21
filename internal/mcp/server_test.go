@@ -10,8 +10,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"steam.cubus.sh/internal/media"
 	"steam.cubus.sh/internal/models"
 	"steam.cubus.sh/internal/search"
 )
@@ -259,5 +263,236 @@ func TestMCPOAuth21AuthAndRFC9728Header(t *testing.T) {
 	hBoth.ServeHTTP(recStatic, reqStatic)
 	if recStatic.Code != http.StatusOK {
 		t.Fatalf("expected 200 with static fallback token, got %d", recStatic.Code)
+	}
+}
+
+type multiVisualEngine struct {
+	fakeSearchEngine
+	assets []models.VisualAsset
+}
+
+func (m *multiVisualEngine) GetTitleVisualURLs(_ context.Context, _ int64, maxImages int) ([]models.VisualAsset, error) {
+	if maxImages < len(m.assets) {
+		return m.assets[:maxImages], nil
+	}
+	return m.assets, nil
+}
+
+type slowCountingFetcher struct {
+	data        []byte
+	delay       time.Duration
+	calls       atomic.Int32
+	inFlight    atomic.Int32
+	maxInFlight atomic.Int32
+}
+
+func (f *slowCountingFetcher) FetchBytes(ctx context.Context, _ string, _ int64) ([]byte, string, error) {
+	f.calls.Add(1)
+	cur := f.inFlight.Add(1)
+	defer f.inFlight.Add(-1)
+	for {
+		prev := f.maxInFlight.Load()
+		if cur <= prev || f.maxInFlight.CompareAndSwap(prev, cur) {
+			break
+		}
+	}
+	if f.delay > 0 {
+		select {
+		case <-time.After(f.delay):
+		case <-ctx.Done():
+			return nil, "", ctx.Err()
+		}
+	}
+	return f.data, "image/png", nil
+}
+
+func TestInspectTitleVisualsParallelFetchAndCacheHit(t *testing.T) {
+	assets := []models.VisualAsset{
+		{Kind: "screenshot", URL: "https://shared.fastly.steamstatic.com/a.png"},
+		{Kind: "screenshot", URL: "https://shared.fastly.steamstatic.com/b.png"},
+		{Kind: "screenshot", URL: "https://shared.fastly.steamstatic.com/c.png"},
+		{Kind: "header", URL: "https://shared.fastly.steamstatic.com/d.png"},
+	}
+	fetcher := &slowCountingFetcher{data: makePNG(t, 400, 300), delay: 80 * time.Millisecond}
+	h, err := NewHandler(Deps{
+		SearchEngine: &multiVisualEngine{assets: assets},
+		MediaFetcher: fetcher,
+		BearerToken:  "valid-secret-mcp-token-9999",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	callInspect := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(
+			`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"inspect_title_visuals","arguments":{"appid":367520,"max_images":4}}}`,
+		))
+		req.Header.Set("Authorization", "Bearer valid-secret-mcp-token-9999")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	r1 := callInspect()
+	if r1.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", r1.Code, r1.Body.String())
+	}
+	if fetcher.maxInFlight.Load() < 2 {
+		t.Fatalf("expected concurrent asset fetches (maxInFlight >= 2), got %d", fetcher.maxInFlight.Load())
+	}
+	if fetcher.calls.Load() != 4 {
+		t.Fatalf("expected 4 CDN fetches on cold call, got %d", fetcher.calls.Load())
+	}
+
+	var parsed struct {
+		Result callToolResult `json:"result"`
+	}
+	if err := json.Unmarshal(r1.Body.Bytes(), &parsed); err != nil {
+		t.Fatal(err)
+	}
+	if len(parsed.Result.Content) != 5 {
+		t.Fatalf("expected 1 summary + 4 images, got %d blocks", len(parsed.Result.Content))
+	}
+	var summary struct {
+		Images []struct {
+			Index int    `json:"index"`
+			URL   string `json:"url"`
+		} `json:"images"`
+	}
+	if err := json.Unmarshal([]byte(parsed.Result.Content[0].Text), &summary); err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range assets {
+		if summary.Images[i].Index != i || summary.Images[i].URL != want.URL {
+			t.Fatalf("deterministic asset order broken at %d: got %+v want %s", i, summary.Images[i], want.URL)
+		}
+	}
+
+	// Fill semaphore completely: warm cache hit must still succeed immediately with 0 CDN calls.
+	for i := 0; i < cap(h.visualSem); i++ {
+		h.visualSem <- struct{}{}
+	}
+	defer func() {
+		for i := 0; i < cap(h.visualSem); i++ {
+			<-h.visualSem
+		}
+	}()
+
+	r2 := callInspect()
+	if r2.Code != http.StatusOK || fetcher.calls.Load() != 4 {
+		t.Fatalf("expected warm cache hit without extra fetches, code=%d calls=%d", r2.Code, fetcher.calls.Load())
+	}
+}
+
+func TestVisualCacheLRUByteCapTTLAndSingleflight(t *testing.T) {
+	now := time.Now()
+	c := newVisualCache(100, 10, 5*time.Minute)
+	c.nowFn = func() time.Time { return now }
+
+	mkImg := func(n int) media.PreparedImage {
+		return media.PreparedImage{JPEGBytes: bytes.Repeat([]byte("a"), n), Width: 100, Height: 100, OriginalFormat: "JPEG"}
+	}
+
+	// Singleflight deduplicates concurrent callers.
+	var calls atomic.Int32
+	gate := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			img, _, err := c.getOrCompute(context.Background(), "u1", func(context.Context) (media.PreparedImage, error) {
+				calls.Add(1)
+				<-gate
+				return mkImg(60), nil
+			})
+			if err != nil || len(img.JPEGBytes) != 60 {
+				t.Errorf("unexpected result: len=%d err=%v", len(img.JPEGBytes), err)
+			}
+		}()
+	}
+	time.Sleep(15 * time.Millisecond)
+	close(gate)
+	wg.Wait()
+	if calls.Load() != 1 {
+		t.Fatalf("expected 1 singleflight call, got %d", calls.Load())
+	}
+
+	// Byte-cap LRU eviction: u1(60B) + u2(60B) > 100B evicts u1.
+	_, _, err := c.getOrCompute(context.Background(), "u2", func(context.Context) (media.PreparedImage, error) {
+		return mkImg(60), nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := c.get("u1"); ok {
+		t.Fatal("expected u1 evicted by byte cap")
+	}
+	if _, ok := c.get("u2"); !ok {
+		t.Fatal("expected u2 retained")
+	}
+
+	// TTL expiration removes stale entry.
+	now = now.Add(6 * time.Minute)
+	if _, ok := c.get("u2"); ok {
+		t.Fatal("expected u2 expired after TTL")
+	}
+
+	// Overwrite updates totalBytes accounting accurately.
+	c.mu.Lock()
+	c.putLocked("u_ow", mkImg(40), now)
+	c.putLocked("u_ow", mkImg(70), now)
+	gotBytes := c.totalBytes
+	c.mu.Unlock()
+	if gotBytes != 70 {
+		t.Fatalf("expected totalBytes=70 after overwrite, got %d", gotBytes)
+	}
+
+	// Leader cancellation must not poison a waiting follower.
+	leaderCtx, cancelLeader := context.WithCancel(context.Background())
+	defer cancelLeader()
+	started := make(chan struct{})
+	var lCalls atomic.Int32
+	var wg2 sync.WaitGroup
+	wg2.Add(2)
+	go func() {
+		defer wg2.Done()
+		_, _, _ = c.getOrCompute(leaderCtx, "u_cancel", func(ctx context.Context) (media.PreparedImage, error) {
+			lCalls.Add(1)
+			close(started)
+			<-ctx.Done()
+			return media.PreparedImage{}, ctx.Err()
+		})
+	}()
+	var fImg media.PreparedImage
+	var fErr error
+	go func() {
+		defer wg2.Done()
+		<-started
+		fImg, _, fErr = c.getOrCompute(context.Background(), "u_cancel", func(context.Context) (media.PreparedImage, error) {
+			lCalls.Add(1)
+			return mkImg(25), nil
+		})
+	}()
+	<-started
+	time.Sleep(10 * time.Millisecond)
+	cancelLeader()
+	wg2.Wait()
+	if fErr != nil || len(fImg.JPEGBytes) != 25 || lCalls.Load() != 2 {
+		t.Fatalf("follower failed after leader cancel: len=%d err=%v calls=%d", len(fImg.JPEGBytes), fErr, lCalls.Load())
+	}
+
+	// Panic inside compute cleans up inflight without deadlocking subsequent callers.
+	func() {
+		defer func() { _ = recover() }()
+		_, _, _ = c.getOrCompute(context.Background(), "u_panic", func(context.Context) (media.PreparedImage, error) {
+			panic("boom")
+		})
+	}()
+	img, _, err := c.getOrCompute(context.Background(), "u_panic", func(context.Context) (media.PreparedImage, error) {
+		return mkImg(20), nil
+	})
+	if err != nil || len(img.JPEGBytes) != 20 {
+		t.Fatalf("expected clean recovery after panic, len=%d err=%v", len(img.JPEGBytes), err)
 	}
 }
