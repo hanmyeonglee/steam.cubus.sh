@@ -13,7 +13,7 @@ import (
 )
 
 const (
-	MaxAllowedDBPoolSize = 10
+	MaxAllowedDBPoolSize = 20
 	MinStorefrontDelayMS = 500
 	MaxStorefrontDelayMS = 60_000
 	DefaultPublicPort    = 8000
@@ -80,8 +80,8 @@ type Config struct {
 // Default returns Config populated with safe defaults.
 func Default() Config {
 	return Config{
-		DBPoolMinConns:                  1,
-		DBPoolMaxConns:                  8,
+		DBPoolMinConns:                  4,
+		DBPoolMaxConns:                  16,
 		DBPoolTimeout:                   10 * time.Second,
 		DBConnectTimeout:                5 * time.Second,
 		DBStatementTimeout:              30 * time.Second,
@@ -129,11 +129,11 @@ func Load(getenv func(string) string) (Config, error) {
 	cfg.DBBrokerURL = strings.TrimSpace(getenv("DB_BROKER_URL"))
 	cfg.DatabaseURL = strings.TrimSpace(getenv("DATABASE_URL"))
 
-	poolMin, err := parseInt(getenv, "DB_POOL_MIN_SIZE", 1, 1, MaxAllowedDBPoolSize)
+	poolMin, err := parseInt(getenv, "DB_POOL_MIN_SIZE", 4, 1, MaxAllowedDBPoolSize)
 	if err != nil {
 		return Config{}, err
 	}
-	poolMax, err := parseInt(getenv, "DB_POOL_MAX_SIZE", 8, 1, MaxAllowedDBPoolSize)
+	poolMax, err := parseInt(getenv, "DB_POOL_MAX_SIZE", 16, 1, MaxAllowedDBPoolSize)
 	if err != nil {
 		return Config{}, err
 	}

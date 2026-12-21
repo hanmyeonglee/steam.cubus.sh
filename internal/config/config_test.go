@@ -22,7 +22,7 @@ func TestLoadDefaultsAndOverrides(t *testing.T) {
 	if cfg.PublicBaseURL != "http://127.0.0.1:8000" {
 		t.Fatalf("unexpected default PUBLIC_BASE_URL: %q", cfg.PublicBaseURL)
 	}
-	if cfg.DBPoolMaxConns != 8 || cfg.DBPoolMinConns != 1 {
+	if cfg.DBPoolMaxConns != 16 || cfg.DBPoolMinConns != 4 {
 		t.Fatalf("unexpected default pool bounds: %d..%d", cfg.DBPoolMinConns, cfg.DBPoolMaxConns)
 	}
 	if cfg.TextModel != "bge-m3" || cfg.VisualModel != "siglip2" || cfg.AudioModel != "clap" {
@@ -82,7 +82,7 @@ func TestLoadValidationErrors(t *testing.T) {
 		name string
 		env  map[string]string
 	}{
-		{"pool max too high", map[string]string{"DB_POOL_MAX_SIZE": "11"}},
+		{"pool max too high", map[string]string{"DB_POOL_MAX_SIZE": "21"}},
 		{"pool min > max", map[string]string{"DB_POOL_MIN_SIZE": "6", "DB_POOL_MAX_SIZE": "4"}},
 		{"delay too low", map[string]string{"STEAM_DEFAULT_DELAY_MS": "499"}},
 		{"delay too high", map[string]string{"STEAM_DEFAULT_DELAY_MS": "60001"}},

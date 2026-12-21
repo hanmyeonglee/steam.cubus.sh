@@ -68,6 +68,7 @@ var SchemaStatements = []string{
 	`CREATE INDEX IF NOT EXISTS idx_titles_name_trgm ON titles USING GIN (name gin_trgm_ops);`,
 	`CREATE INDEX IF NOT EXISTS idx_titles_name_ko_trgm ON titles USING GIN (name_ko gin_trgm_ops);`,
 	`CREATE INDEX IF NOT EXISTS idx_titles_reviews_total ON titles (reviews_total DESC, appid ASC);`,
+	`CREATE INDEX IF NOT EXISTS idx_titles_default_sort ON titles (reviews_total DESC, review_positive_pct DESC NULLS LAST, appid ASC);`,
 	`CREATE INDEX IF NOT EXISTS idx_titles_release_date ON titles (release_date DESC NULLS LAST);`,
 	`CREATE INDEX IF NOT EXISTS idx_titles_price_cents ON titles (price_cents NULLS LAST);`,
 	`CREATE INDEX IF NOT EXISTS idx_titles_deck_category ON titles (deck_category);`,
@@ -97,6 +98,7 @@ var SchemaStatements = []string{
 		PRIMARY KEY (appid, tag_id)
 	);`,
 	`CREATE INDEX IF NOT EXISTS idx_title_tags_tag_appid ON title_tags (tag_id, appid);`,
+	`CREATE INDEX IF NOT EXISTS idx_title_tags_appid_weight ON title_tags (appid, weight DESC, tag_id);`,
 
 	`CREATE TABLE IF NOT EXISTS reviews (
 		recommendation_id TEXT PRIMARY KEY,

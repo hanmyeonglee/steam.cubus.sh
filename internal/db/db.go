@@ -95,7 +95,7 @@ func OpenWithDSN(ctx context.Context, dsn string, cfg config.Config, runMigratio
 	poolCfg.HealthCheckPeriod = 30 * time.Second
 
 	if runMigrations {
-		bootCtx, cancel := context.WithTimeout(ctx, max(cfg.DBConnectTimeout*2, 15*time.Second))
+		bootCtx, cancel := context.WithTimeout(ctx, max(cfg.DBConnectTimeout*2, 60*time.Second))
 		bootConn, err := pgx.ConnectConfig(bootCtx, poolCfg.ConnConfig.Copy())
 		if err != nil {
 			cancel()

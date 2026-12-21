@@ -37,10 +37,11 @@ const (
 )
 
 const serverInstructions = "Steam catalog multimodal discovery engine for steam.cubus.sh. " +
-	"Use search_titles with independent text_query, visual_query, and audio_query prompts " +
-	"plus structured filters, find_similar_titles to traverse embeddings and Valve's MoreLikeThis graph, " +
-	"get_title_details for full reviews/achievements/patch notes, inspect_title_visuals to visually verify " +
-	"art style from Steam CDN screenshots/GIFs, and get_catalog_stats to inspect indexing coverage."
+	"Search workflow: (1) clarify user preferences/constraints first; " +
+	"(2) when a reference title is known, prefer find_similar_titles with channels=['text','visual','audio'] and include_valve_graph=true; " +
+	"(3) use search_titles combining text_query + structured filters, add visual_query for art style/atmosphere or indie discovery, " +
+	"and add audio_query ONLY when music/sound/audio mood is explicitly requested (omit audio_query for purely mechanical queries to avoid genre drift); " +
+	"(4) verify top candidates with get_title_details (reviews/achievements/patch notes) and inspect_title_visuals (screenshots/GIFs) before recommending."
 
 // MediaDownloader abstracts Steam CDN fetching for inspect_title_visuals.
 type MediaDownloader interface {

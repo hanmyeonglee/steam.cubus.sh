@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -27,6 +28,7 @@ import (
 const (
 	DefaultRRFK           = 60
 	ChannelCandidateLimit = 200
+	DefaultCandidateLimit = 100
 	MaxSearchLimit        = 100
 	MaxSearchOffset       = 5000
 )
@@ -247,7 +249,7 @@ func BuildHybridSearchSQL(in HybridSQLParams) (string, []any, []string, error) {
 		in.RRFK = DefaultRRFK
 	}
 	if in.CandidateLimit <= 0 {
-		in.CandidateLimit = ChannelCandidateLimit
+		in.CandidateLimit = DefaultCandidateLimit
 	}
 
 	filterClauses, params, err := BuildFilterClauses(in.Filters, "t", 1)
@@ -259,13 +261,17 @@ func BuildHybridSearchSQL(in HybridSQLParams) (string, []any, []string, error) {
 		return fmt.Sprintf("$%d", len(params))
 	}
 
+	hasFilters := len(filterClauses) > 0
 	whereSQL := ""
-	if len(filterClauses) > 0 {
+	if hasFilters {
 		whereSQL = "WHERE " + strings.Join(filterClauses, " AND ")
 	}
 
 	activeChannels := make([]string, 0, 4)
-	ctes := []string{fmt.Sprintf("filtered_titles AS (SELECT t.appid FROM titles t %s)", whereSQL)}
+	var ctes []string
+	if hasFilters {
+		ctes = append(ctes, fmt.Sprintf("filtered_titles AS (SELECT t.appid FROM titles t %s)", whereSQL))
+	}
 	var unionParts []string
 
 	if in.TextQuery != "" {
@@ -273,6 +279,10 @@ func BuildHybridSearchSQL(in HybridSQLParams) (string, []any, []string, error) {
 		pQuery := nextParam(in.TextQuery)
 		pLike := nextParam(EscapeLike(in.TextQuery))
 		pCand := nextParam(in.CandidateLimit)
+		joinFilter := ""
+		if hasFilters {
+			joinFilter = "JOIN filtered_titles ft ON ft.appid = t.appid"
+		}
 		ctes = append(ctes, fmt.Sprintf(`
 			fts_scored AS (
 				SELECT t.appid,
@@ -282,7 +292,7 @@ func BuildHybridSearchSQL(in HybridSQLParams) (string, []any, []string, error) {
 				       ) AS score,
 				       t.reviews_total
 				FROM titles t
-				JOIN filtered_titles ft ON ft.appid = t.appid
+				%s
 				WHERE t.fts @@ websearch_to_tsquery('simple', %s)
 				   OR t.name ILIKE %s ESCAPE '\'
 				   OR t.name_ko ILIKE %s ESCAPE '\'
@@ -295,7 +305,7 @@ func BuildHybridSearchSQL(in HybridSQLParams) (string, []any, []string, error) {
 				FROM fts_scored
 				ORDER BY rnk ASC
 			)
-		`, pQuery, pQuery, pQuery, pQuery, pLike, pLike, pCand))
+		`, pQuery, pQuery, pQuery, joinFilter, pQuery, pLike, pLike, pCand))
 		unionParts = append(unionParts, "SELECT appid, 'fts' AS channel, rnk FROM fts_ranks")
 	}
 
@@ -303,12 +313,16 @@ func BuildHybridSearchSQL(in HybridSQLParams) (string, []any, []string, error) {
 		activeChannels = append(activeChannels, "text")
 		pVec := nextParam(in.TextVecLiteral)
 		pCand := nextParam(in.CandidateLimit)
+		joinFilter := ""
+		if hasFilters {
+			joinFilter = "JOIN filtered_titles ft ON ft.appid = e.appid"
+		}
 		ctes = append(ctes, fmt.Sprintf(`
 			text_vec_nearest AS (
 				SELECT e.appid,
 				       (e.embedding <=> %s::halfvec) AS dist
 				FROM title_embeddings_text e
-				JOIN filtered_titles ft ON ft.appid = e.appid
+				%s
 				ORDER BY e.embedding <=> %s::halfvec ASC
 				LIMIT %s
 			),
@@ -317,21 +331,25 @@ func BuildHybridSearchSQL(in HybridSQLParams) (string, []any, []string, error) {
 				       ROW_NUMBER() OVER (ORDER BY dist ASC, appid ASC) AS rnk
 				FROM text_vec_nearest
 			)
-		`, pVec, pVec, pCand))
+		`, pVec, joinFilter, pVec, pCand))
 		unionParts = append(unionParts, "SELECT appid, 'text' AS channel, rnk FROM text_vec_ranks")
 	}
 
 	if in.VisualVecLiteral != "" {
 		activeChannels = append(activeChannels, "visual")
 		pVec := nextParam(in.VisualVecLiteral)
-		pFrameLim := nextParam(in.CandidateLimit * 4)
+		pFrameLim := nextParam(in.CandidateLimit * 2)
 		pCand := nextParam(in.CandidateLimit)
+		joinFilter := ""
+		if hasFilters {
+			joinFilter = "JOIN filtered_titles ft ON ft.appid = v.appid"
+		}
 		ctes = append(ctes, fmt.Sprintf(`
 			visual_nearest_frames AS (
 				SELECT v.appid,
 				       (v.embedding <=> %s::halfvec) AS dist
 				FROM title_embeddings_visual v
-				JOIN filtered_titles ft ON ft.appid = v.appid
+				%s
 				ORDER BY v.embedding <=> %s::halfvec ASC
 				LIMIT %s
 			),
@@ -347,7 +365,7 @@ func BuildHybridSearchSQL(in HybridSQLParams) (string, []any, []string, error) {
 				       ROW_NUMBER() OVER (ORDER BY best_dist ASC, appid ASC) AS rnk
 				FROM visual_best
 			)
-		`, pVec, pVec, pFrameLim, pCand))
+		`, pVec, joinFilter, pVec, pFrameLim, pCand))
 		unionParts = append(unionParts, "SELECT appid, 'visual' AS channel, rnk FROM visual_vec_ranks")
 	}
 
@@ -355,12 +373,16 @@ func BuildHybridSearchSQL(in HybridSQLParams) (string, []any, []string, error) {
 		activeChannels = append(activeChannels, "audio")
 		pVec := nextParam(in.AudioVecLiteral)
 		pCand := nextParam(in.CandidateLimit)
+		joinFilter := ""
+		if hasFilters {
+			joinFilter = "JOIN filtered_titles ft ON ft.appid = a.appid"
+		}
 		ctes = append(ctes, fmt.Sprintf(`
 			audio_vec_nearest AS (
 				SELECT a.appid,
 				       (a.embedding <=> %s::halfvec) AS dist
 				FROM title_embeddings_audio a
-				JOIN filtered_titles ft ON ft.appid = a.appid
+				%s
 				ORDER BY a.embedding <=> %s::halfvec ASC
 				LIMIT %s
 			),
@@ -369,24 +391,57 @@ func BuildHybridSearchSQL(in HybridSQLParams) (string, []any, []string, error) {
 				       ROW_NUMBER() OVER (ORDER BY dist ASC, appid ASC) AS rnk
 				FROM audio_vec_nearest
 			)
-		`, pVec, pVec, pCand))
+		`, pVec, joinFilter, pVec, pCand))
 		unionParts = append(unionParts, "SELECT appid, 'audio' AS channel, rnk FROM audio_vec_ranks")
 	}
 
 	if len(unionParts) == 0 {
 		pLim := nextParam(in.Limit)
 		pOff := nextParam(in.Offset)
+		if !hasFilters {
+			sql := fmt.Sprintf(`
+				WITH page AS (
+					SELECT t.appid
+					FROM titles t
+					ORDER BY t.reviews_total DESC, t.review_positive_pct DESC NULLS LAST, t.appid ASC
+					LIMIT %s OFFSET %s
+				)
+				SELECT %s,
+				       0.0::double precision AS rrf_score,
+				       '{}'::jsonb AS channel_ranks,
+				       COALESCE(
+				           NULLIF((SELECT reltuples::bigint FROM pg_class WHERE oid = 'titles'::regclass AND reltuples > 0), 0),
+				           (SELECT COUNT(*) FROM titles)
+				       )::int AS total_matches
+				FROM page p
+				JOIN titles t ON t.appid = p.appid
+				ORDER BY t.reviews_total DESC, t.review_positive_pct DESC NULLS LAST, t.appid ASC
+			`, pLim, pOff, titleSummarySelectCols)
+			return sql, params, activeChannels, nil
+		}
 		sql := fmt.Sprintf(`
-			WITH %s
+			WITH filtered_ids AS (
+				SELECT t.appid, t.reviews_total, t.review_positive_pct
+				FROM titles t
+				%s
+			),
+			total_cnt AS (
+				SELECT COUNT(*)::int AS cnt FROM filtered_ids
+			),
+			page AS (
+				SELECT appid
+				FROM filtered_ids
+				ORDER BY reviews_total DESC, review_positive_pct DESC NULLS LAST, appid ASC
+				LIMIT %s OFFSET %s
+			)
 			SELECT %s,
 			       0.0::double precision AS rrf_score,
 			       '{}'::jsonb AS channel_ranks,
-			       COUNT(*) OVER () AS total_matches
-			FROM titles t
-			JOIN filtered_titles ft ON ft.appid = t.appid
+			       (SELECT cnt FROM total_cnt) AS total_matches
+			FROM page p
+			JOIN titles t ON t.appid = p.appid
 			ORDER BY t.reviews_total DESC, t.review_positive_pct DESC NULLS LAST, t.appid ASC
-			LIMIT %s OFFSET %s
-		`, strings.Join(ctes, ", "), titleSummarySelectCols, pLim, pOff)
+		`, whereSQL, pLim, pOff, titleSummarySelectCols)
 		return sql, params, activeChannels, nil
 	}
 
@@ -406,17 +461,28 @@ func BuildHybridSearchSQL(in HybridSQLParams) (string, []any, []string, error) {
 
 	pLim := nextParam(in.Limit)
 	pOff := nextParam(in.Offset)
+	ctes = append(ctes, fmt.Sprintf(`
+		page AS (
+			SELECT f.appid,
+			       f.rrf_score,
+			       f.channel_ranks,
+			       COUNT(*) OVER () AS total_matches
+			FROM fused f
+			JOIN titles t ON t.appid = f.appid
+			ORDER BY f.rrf_score DESC, t.reviews_total DESC, t.appid ASC
+			LIMIT %s OFFSET %s
+		)
+	`, pLim, pOff))
 	sql := fmt.Sprintf(`
 		WITH %s
 		SELECT %s,
-		       f.rrf_score,
-		       f.channel_ranks,
-		       COUNT(*) OVER () AS total_matches
-		FROM fused f
-		JOIN titles t ON t.appid = f.appid
-		ORDER BY f.rrf_score DESC, t.reviews_total DESC, t.appid ASC
-		LIMIT %s OFFSET %s
-	`, strings.Join(ctes, ", "), titleSummarySelectCols, pLim, pOff)
+		       p.rrf_score,
+		       p.channel_ranks,
+		       p.total_matches
+		FROM page p
+		JOIN titles t ON t.appid = p.appid
+		ORDER BY p.rrf_score DESC, t.reviews_total DESC, t.appid ASC
+	`, strings.Join(ctes, ", "), titleSummarySelectCols)
 	return sql, params, activeChannels, nil
 }
 
@@ -441,28 +507,66 @@ type Engine interface {
 
 // Service implements Engine backed by PostgreSQL + pgvector and centralized gpu-worker.
 type Service struct {
-	db   *db.Database
-	gpu  gpuclient.Embedder
-	rrfK int
+	db       *db.Database
+	gpu      gpuclient.Embedder
+	rrfK     int
+	vecCache *vectorCache
 }
 
 func NewService(database *db.Database, gpu gpuclient.Embedder) *Service {
 	return &Service{
-		db:   database,
-		gpu:  gpu,
-		rrfK: DefaultRRFK,
+		db:       database,
+		gpu:      gpu,
+		rrfK:     DefaultRRFK,
+		vecCache: newVectorCache(defaultVectorCacheCapacity),
 	}
 }
 
-func enableHNSWIterativeScan(ctx context.Context, tx pgx.Tx) {
-	if _, err := tx.Exec(ctx, "SAVEPOINT sp_hnsw_iter"); err != nil {
+func setLocalPGConfig(ctx context.Context, tx pgx.Tx, spName, setting, value string) {
+	if _, err := tx.Exec(ctx, "SAVEPOINT "+spName); err != nil {
 		return
 	}
-	if _, err := tx.Exec(ctx, "SET LOCAL hnsw.iterative_scan = 'relaxed_order'"); err != nil {
-		_, _ = tx.Exec(ctx, "ROLLBACK TO SAVEPOINT sp_hnsw_iter")
+	if _, err := tx.Exec(ctx, "SELECT set_config($1, $2, true)", setting, value); err != nil {
+		_, _ = tx.Exec(ctx, "ROLLBACK TO SAVEPOINT "+spName)
 		return
 	}
-	_, _ = tx.Exec(ctx, "RELEASE SAVEPOINT sp_hnsw_iter")
+	_, _ = tx.Exec(ctx, "RELEASE SAVEPOINT "+spName)
+}
+
+func configureHNSWSearch(ctx context.Context, tx pgx.Tx, hasFilters bool, efSearch int) {
+	if efSearch > 0 {
+		setLocalPGConfig(ctx, tx, "sp_hnsw_ef", "hnsw.ef_search", strconv.Itoa(efSearch))
+	}
+	if hasFilters {
+		setLocalPGConfig(ctx, tx, "sp_hnsw_iter", "hnsw.iterative_scan", "relaxed_order")
+		setLocalPGConfig(ctx, tx, "sp_hnsw_max", "hnsw.max_scan_tuples", "20000")
+	}
+}
+
+func (s *Service) embedQueryCached(
+	ctx context.Context,
+	channel, modelID, query string,
+	dim int,
+	embedFn func(context.Context, []string, gpuclient.Priority) ([][]float32, error),
+) (string, error) {
+	compute := func(c context.Context) (string, error) {
+		vecs, err := embedFn(c, []string{query}, gpuclient.PriorityHigh)
+		if err != nil {
+			return "", err
+		}
+		if len(vecs) == 0 {
+			return "", errors.New("gpu-worker returned empty vectors")
+		}
+		return db.FormatHalfvec(vecs[0], dim)
+	}
+	if s.vecCache == nil {
+		return compute(ctx)
+	}
+	return s.vecCache.getOrCompute(ctx, vectorCacheKey{
+		channel: channel,
+		modelID: modelID,
+		query:   query,
+	}, compute)
 }
 
 func (s *Service) SearchTitles(ctx context.Context, params SearchParams) (models.SearchResult, error) {
@@ -490,35 +594,74 @@ func (s *Service) SearchTitles(ctx context.Context, params SearchParams) (models
 		if s.gpu == nil || !s.gpu.Available() {
 			addWarning("gpu_worker_unavailable")
 		} else {
+			textModel, visualModel, audioModel := s.gpu.ModelIDs()
+			var (
+				wg         sync.WaitGroup
+				textWarn   bool
+				visualWarn bool
+				audioWarn  bool
+			)
 			if tq != "" {
-				vecs, err := s.gpu.EmbedText(ctx, []string{tq}, gpuclient.PriorityHigh)
-				if err != nil {
-					slog.Warn("text vector query degraded to FTS", "err", err)
-					addWarning("gpu_worker_unavailable")
-				} else if lit, err := db.FormatHalfvec(vecs[0], db.TextEmbeddingDim); err == nil {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					lit, err := s.embedQueryCached(ctx, "text", textModel, tq, db.TextEmbeddingDim, s.gpu.EmbedText)
+					if err != nil {
+						if ctx.Err() == nil {
+							slog.Warn("text vector query degraded to FTS", "err", err)
+						}
+						textWarn = true
+						return
+					}
 					textVecLit = lit
-				}
+				}()
 			}
 			if vq != "" {
-				vecs, err := s.gpu.EmbedImageText(ctx, []string{vq}, gpuclient.PriorityHigh)
-				if err != nil {
-					slog.Warn("visual vector query unavailable", "err", err)
-					addWarning("gpu_worker_unavailable")
-				} else if lit, err := db.FormatHalfvec(vecs[0], db.VisualEmbeddingDim); err == nil {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					lit, err := s.embedQueryCached(ctx, "visual", visualModel, vq, db.VisualEmbeddingDim, s.gpu.EmbedImageText)
+					if err != nil {
+						if ctx.Err() == nil {
+							slog.Warn("visual vector query unavailable", "err", err)
+						}
+						visualWarn = true
+						return
+					}
 					visualVecLit = lit
-				}
+				}()
 			}
 			if aq != "" {
-				vecs, err := s.gpu.EmbedAudioText(ctx, []string{aq}, gpuclient.PriorityHigh)
-				if err != nil {
-					slog.Warn("audio vector query unavailable", "err", err)
-					addWarning("gpu_worker_unavailable")
-				} else if lit, err := db.FormatHalfvec(vecs[0], db.AudioEmbeddingDim); err == nil {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					lit, err := s.embedQueryCached(ctx, "audio", audioModel, aq, db.AudioEmbeddingDim, s.gpu.EmbedAudioText)
+					if err != nil {
+						if ctx.Err() == nil {
+							slog.Warn("audio vector query unavailable", "err", err)
+						}
+						audioWarn = true
+						return
+					}
 					audioVecLit = lit
-				}
+				}()
+			}
+			wg.Wait()
+			if err := ctx.Err(); err != nil {
+				return models.SearchResult{}, err
+			}
+			if textWarn || visualWarn || audioWarn {
+				addWarning("gpu_worker_unavailable")
 			}
 		}
 	}
+
+	candidateLimit := max(DefaultCandidateLimit, min(ChannelCandidateLimit, (limit+offset)*2))
+	filterClauses, _, err := BuildFilterClauses(params.Filters, "t", 1)
+	if err != nil {
+		return models.SearchResult{}, err
+	}
+	hasFilters := len(filterClauses) > 0
 
 	sqlStr, sqlParams, activeChannels, err := BuildHybridSearchSQL(HybridSQLParams{
 		TextQuery:        tq,
@@ -529,6 +672,7 @@ func (s *Service) SearchTitles(ctx context.Context, params SearchParams) (models
 		Limit:            limit,
 		Offset:           offset,
 		RRFK:             s.rrfK,
+		CandidateLimit:   candidateLimit,
 	})
 	if err != nil {
 		return models.SearchResult{}, err
@@ -540,8 +684,13 @@ func (s *Service) SearchTitles(ctx context.Context, params SearchParams) (models
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	if slices.Contains(activeChannels, "text") || slices.Contains(activeChannels, "visual") || slices.Contains(activeChannels, "audio") {
-		enableHNSWIterativeScan(ctx, tx)
+	hasVisual := slices.Contains(activeChannels, "visual")
+	if slices.Contains(activeChannels, "text") || hasVisual || slices.Contains(activeChannels, "audio") {
+		efSearch := candidateLimit
+		if hasVisual {
+			efSearch = max(efSearch, candidateLimit*2)
+		}
+		configureHNSWSearch(ctx, tx, hasFilters, efSearch)
 	}
 
 	rows, err := tx.Query(ctx, sqlStr, sqlParams...)
@@ -574,10 +723,15 @@ func (s *Service) SearchTitles(ctx context.Context, params SearchParams) (models
 			Limit:            1,
 			Offset:           0,
 			RRFK:             s.rrfK,
+			CandidateLimit:   candidateLimit,
 		})
 		if err == nil {
 			cRows, cErr := tx.Query(ctx, countSQL, countParams...)
-			if cErr == nil {
+			if cErr != nil {
+				if ctx.Err() != nil {
+					return models.SearchResult{}, cErr
+				}
+			} else {
 				if cRows.Next() {
 					_, totalMatches, scanErr := scanSearchHitRow(cRows)
 					if scanErr == nil {
@@ -670,8 +824,9 @@ func (s *Service) FindSimilarTitles(ctx context.Context, appidOrTitle string, ch
 		return nil, err
 	}
 
+	candLimit := max(DefaultCandidateLimit, min(ChannelCandidateLimit, clampedLimit*4))
 	if len(requested) > 0 {
-		enableHNSWIterativeScan(ctx, tx)
+		configureHNSWSearch(ctx, tx, false, max(80, candLimit+8))
 	}
 
 	rankedLists := make(map[string][]int64)
@@ -699,7 +854,7 @@ func (s *Service) FindSimilarTitles(ctx context.Context, appidOrTitle string, ch
 			   AND EXISTS (SELECT 1 FROM title_embeddings_text WHERE appid = $1)
 			 ORDER BY other.embedding <=> (SELECT embedding FROM title_embeddings_text WHERE appid = $1) ASC
 			 LIMIT $2`,
-			seed.AppID, ChannelCandidateLimit,
+			seed.AppID, candLimit,
 		)
 		ids, err := collectIDs(rows, err)
 		if err != nil {
@@ -711,7 +866,7 @@ func (s *Service) FindSimilarTitles(ctx context.Context, appidOrTitle string, ch
 	}
 
 	if requested["visual"] {
-		perFrameLimit := max(50, ChannelCandidateLimit/2)
+		perFrameLimit := max(50, candLimit/2)
 		rows, err := tx.Query(ctx,
 			`WITH seed_frames AS (
 				SELECT embedding
@@ -736,7 +891,7 @@ func (s *Service) FindSimilarTitles(ctx context.Context, appidOrTitle string, ch
 			GROUP BY appid
 			ORDER BY MIN(dist) ASC, appid ASC
 			LIMIT $3`,
-			seed.AppID, perFrameLimit, ChannelCandidateLimit,
+			seed.AppID, perFrameLimit, candLimit,
 		)
 		ids, err := collectIDs(rows, err)
 		if err != nil {
@@ -755,7 +910,7 @@ func (s *Service) FindSimilarTitles(ctx context.Context, appidOrTitle string, ch
 			   AND EXISTS (SELECT 1 FROM title_embeddings_audio WHERE appid = $1)
 			 ORDER BY other.embedding <=> (SELECT embedding FROM title_embeddings_audio WHERE appid = $1) ASC
 			 LIMIT $2`,
-			seed.AppID, ChannelCandidateLimit,
+			seed.AppID, candLimit,
 		)
 		ids, err := collectIDs(rows, err)
 		if err != nil {

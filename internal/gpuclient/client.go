@@ -169,6 +169,10 @@ func NewClient(baseURL string, timeout time.Duration, opts ...Option) (*Client, 
 	if c.httpClient == nil {
 		tr := http.DefaultTransport.(*http.Transport).Clone()
 		tr.Proxy = nil // Never route internal gpu network calls through HTTP_PROXY.
+		tr.MaxIdleConns = 128
+		tr.MaxIdleConnsPerHost = 64
+		tr.MaxConnsPerHost = 96
+		tr.IdleConnTimeout = 60 * time.Second
 		c.httpClient = &http.Client{
 			Timeout:   timeout,
 			Transport: tr,
