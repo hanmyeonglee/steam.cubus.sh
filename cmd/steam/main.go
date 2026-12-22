@@ -112,7 +112,6 @@ func main() {
 
 	mcpHandler, err := mcp.NewHandler(mcp.Deps{
 		SearchEngine:        searchService,
-		MediaFetcher:        mediaFetcher,
 		BearerToken:         cfg.MCPBearerToken,
 		OAuthVerifier:       oauthServer.VerifyAccessToken,
 		ResourceMetadataURL: oauthServer.ResourceMetadataURL(),

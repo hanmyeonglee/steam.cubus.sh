@@ -1,21 +1,13 @@
 package mcp
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
-	"image"
-	"image/color"
-	"image/png"
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"testing"
-	"time"
 
-	"steam.cubus.sh/internal/media"
 	"steam.cubus.sh/internal/models"
 	"steam.cubus.sh/internal/search"
 )
@@ -58,25 +50,6 @@ func (f *fakeSearchEngine) GetCatalogStats(_ context.Context, cs models.CrawlerS
 	return models.CatalogStats{TotalTitles: 42, Crawler: cs, Embedder: es}, nil
 }
 
-type fakeMediaDownloader struct {
-	data []byte
-}
-
-func (f *fakeMediaDownloader) FetchBytes(context.Context, string, int64) ([]byte, string, error) {
-	return f.data, "image/png", nil
-}
-
-func makePNG(t *testing.T, w, h int) []byte {
-	t.Helper()
-	img := image.NewRGBA(image.Rect(0, 0, w, h))
-	img.Set(0, 0, color.RGBA{R: 255, G: 0, B: 0, A: 255})
-	var buf bytes.Buffer
-	if err := png.Encode(&buf, img); err != nil {
-		t.Fatal(err)
-	}
-	return buf.Bytes()
-}
-
 func TestMCPFailClosedAndAuth(t *testing.T) {
 	// Empty token fails closed with 503.
 	hDisabled, err := NewHandler(Deps{SearchEngine: &fakeSearchEngine{}})
@@ -101,7 +74,6 @@ func TestMCPFailClosedAndAuth(t *testing.T) {
 	// Missing/wrong Bearer rejected with 401.
 	h, err := NewHandler(Deps{
 		SearchEngine: &fakeSearchEngine{},
-		MediaFetcher: &fakeMediaDownloader{data: makePNG(t, 1200, 600)},
 		BearerToken:  "valid-secret-mcp-token-9999",
 	})
 	if err != nil {
@@ -117,7 +89,6 @@ func TestMCPFailClosedAndAuth(t *testing.T) {
 func TestMCPProtocolAndAll5Tools(t *testing.T) {
 	h, err := NewHandler(Deps{
 		SearchEngine: &fakeSearchEngine{},
-		MediaFetcher: &fakeMediaDownloader{data: makePNG(t, 1400, 700)},
 		BearerToken:  "valid-secret-mcp-token-9999",
 	})
 	if err != nil {
@@ -171,7 +142,7 @@ func TestMCPProtocolAndAll5Tools(t *testing.T) {
 		}
 	}
 
-	// inspect_title_visuals returns text summary + JPEG image content block downscaled <= 1024px.
+	// inspect_title_visuals returns URL-only JSON text block (no proxied image binary block).
 	rVis := call(`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"inspect_title_visuals","arguments":{"appid":367520,"max_images":2}}}`)
 	var visResp struct {
 		Result callToolResult `json:"result"`
@@ -179,8 +150,28 @@ func TestMCPProtocolAndAll5Tools(t *testing.T) {
 	if err := json.Unmarshal(rVis.Body.Bytes(), &visResp); err != nil {
 		t.Fatal(err)
 	}
-	if len(visResp.Result.Content) != 2 || visResp.Result.Content[1].Type != "image" || visResp.Result.Content[1].MimeType != "image/jpeg" {
-		t.Fatalf("unexpected inspect_title_visuals blocks: %+v", visResp.Result.Content)
+	if len(visResp.Result.Content) != 1 || visResp.Result.Content[0].Type != "text" {
+		t.Fatalf("expected 1 text block (URL-only), got %+v", visResp.Result.Content)
+	}
+	var visPayload struct {
+		AppID          int64  `json:"appid"`
+		Found          bool   `json:"found"`
+		StoreURL       string `json:"store_url"`
+		ImagesReturned int    `json:"images_returned"`
+		Images         []struct {
+			Index int    `json:"index"`
+			Kind  string `json:"kind"`
+			URL   string `json:"url"`
+		} `json:"images"`
+	}
+	if err := json.Unmarshal([]byte(visResp.Result.Content[0].Text), &visPayload); err != nil {
+		t.Fatal(err)
+	}
+	if !visPayload.Found || visPayload.AppID != 367520 ||
+		visPayload.StoreURL != "https://store.steampowered.com/app/367520/" ||
+		visPayload.ImagesReturned != 1 || len(visPayload.Images) != 1 ||
+		visPayload.Images[0].URL != "https://shared.fastly.steamstatic.com/ss1.png" {
+		t.Fatalf("unexpected inspect_title_visuals payload: %+v", visPayload)
 	}
 
 	// Invalid JSON-RPC object missing jsonrpc/method and without id returns -32600 (not 202).
@@ -206,7 +197,6 @@ func TestMCPOAuth21AuthAndRFC9728Header(t *testing.T) {
 	// OAuth 2.1 works even when static MCP_BEARER_TOKEN is empty.
 	h, err := NewHandler(Deps{
 		SearchEngine:        &fakeSearchEngine{},
-		MediaFetcher:        &fakeMediaDownloader{data: makePNG(t, 600, 400)},
 		BearerToken:         "",
 		ResourceMetadataURL: metaURL,
 		OAuthVerifier: func(_ context.Context, rawToken string) (bool, error) {
@@ -278,221 +268,93 @@ func (m *multiVisualEngine) GetTitleVisualURLs(_ context.Context, _ int64, maxIm
 	return m.assets, nil
 }
 
-type slowCountingFetcher struct {
-	data        []byte
-	delay       time.Duration
-	calls       atomic.Int32
-	inFlight    atomic.Int32
-	maxInFlight atomic.Int32
-}
-
-func (f *slowCountingFetcher) FetchBytes(ctx context.Context, _ string, _ int64) ([]byte, string, error) {
-	f.calls.Add(1)
-	cur := f.inFlight.Add(1)
-	defer f.inFlight.Add(-1)
-	for {
-		prev := f.maxInFlight.Load()
-		if cur <= prev || f.maxInFlight.CompareAndSwap(prev, cur) {
-			break
-		}
-	}
-	if f.delay > 0 {
-		select {
-		case <-time.After(f.delay):
-		case <-ctx.Done():
-			return nil, "", ctx.Err()
-		}
-	}
-	return f.data, "image/png", nil
-}
-
-func TestInspectTitleVisualsParallelFetchAndCacheHit(t *testing.T) {
+func TestInspectTitleVisualsURLOrderAndEmpty(t *testing.T) {
 	assets := []models.VisualAsset{
-		{Kind: "screenshot", URL: "https://shared.fastly.steamstatic.com/a.png"},
-		{Kind: "screenshot", URL: "https://shared.fastly.steamstatic.com/b.png"},
-		{Kind: "screenshot", URL: "https://shared.fastly.steamstatic.com/c.png"},
-		{Kind: "header", URL: "https://shared.fastly.steamstatic.com/d.png"},
+		{Kind: "gif", URL: "https://shared.fastly.steamstatic.com/a.gif"},
+		{Kind: "screenshot", URL: "https://shared.fastly.steamstatic.com/b.jpg"},
+		{Kind: "header", URL: "https://shared.fastly.steamstatic.com/c.jpg"},
 	}
-	fetcher := &slowCountingFetcher{data: makePNG(t, 400, 300), delay: 80 * time.Millisecond}
 	h, err := NewHandler(Deps{
 		SearchEngine: &multiVisualEngine{assets: assets},
-		MediaFetcher: fetcher,
 		BearerToken:  "valid-secret-mcp-token-9999",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	callInspect := func() *httptest.ResponseRecorder {
-		req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(
-			`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"inspect_title_visuals","arguments":{"appid":367520,"max_images":4}}}`,
-		))
-		req.Header.Set("Authorization", "Bearer valid-secret-mcp-token-9999")
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
-		return rec
+	req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"inspect_title_visuals","arguments":{"appid":730,"max_images":2}}}`,
+	))
+	req.Header.Set("Authorization", "Bearer valid-secret-mcp-token-9999")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
 	}
 
-	r1 := callInspect()
-	if r1.Code != http.StatusOK {
-		t.Fatalf("expected 200, got %d: %s", r1.Code, r1.Body.String())
-	}
-	if fetcher.maxInFlight.Load() < 2 {
-		t.Fatalf("expected concurrent asset fetches (maxInFlight >= 2), got %d", fetcher.maxInFlight.Load())
-	}
-	if fetcher.calls.Load() != 4 {
-		t.Fatalf("expected 4 CDN fetches on cold call, got %d", fetcher.calls.Load())
-	}
-
-	var parsed struct {
+	var resp struct {
 		Result callToolResult `json:"result"`
 	}
-	if err := json.Unmarshal(r1.Body.Bytes(), &parsed); err != nil {
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 		t.Fatal(err)
 	}
-	if len(parsed.Result.Content) != 5 {
-		t.Fatalf("expected 1 summary + 4 images, got %d blocks", len(parsed.Result.Content))
+	if len(resp.Result.Content) != 1 || resp.Result.Content[0].Type != "text" {
+		t.Fatalf("expected single text block, got %+v", resp.Result.Content)
 	}
-	var summary struct {
-		Images []struct {
+	var payload struct {
+		Found          bool   `json:"found"`
+		StoreURL       string `json:"store_url"`
+		ImagesReturned int    `json:"images_returned"`
+		Images         []struct {
 			Index int    `json:"index"`
+			Kind  string `json:"kind"`
 			URL   string `json:"url"`
 		} `json:"images"`
 	}
-	if err := json.Unmarshal([]byte(parsed.Result.Content[0].Text), &summary); err != nil {
+	if err := json.Unmarshal([]byte(resp.Result.Content[0].Text), &payload); err != nil {
 		t.Fatal(err)
 	}
-	for i, want := range assets {
-		if summary.Images[i].Index != i || summary.Images[i].URL != want.URL {
-			t.Fatalf("deterministic asset order broken at %d: got %+v want %s", i, summary.Images[i], want.URL)
+	if !payload.Found || payload.StoreURL != "https://store.steampowered.com/app/730/" || payload.ImagesReturned != 2 {
+		t.Fatalf("unexpected payload: %+v", payload)
+	}
+	for i := 0; i < 2; i++ {
+		if payload.Images[i].Index != i || payload.Images[i].Kind != assets[i].Kind || payload.Images[i].URL != assets[i].URL {
+			t.Fatalf("mismatch at %d: got %+v want %+v", i, payload.Images[i], assets[i])
 		}
 	}
 
-	// Fill semaphore completely: warm cache hit must still succeed immediately with 0 CDN calls.
-	for i := 0; i < cap(h.visualSem); i++ {
-		h.visualSem <- struct{}{}
-	}
-	defer func() {
-		for i := 0; i < cap(h.visualSem); i++ {
-			<-h.visualSem
-		}
-	}()
-
-	r2 := callInspect()
-	if r2.Code != http.StatusOK || fetcher.calls.Load() != 4 {
-		t.Fatalf("expected warm cache hit without extra fetches, code=%d calls=%d", r2.Code, fetcher.calls.Load())
-	}
-}
-
-func TestVisualCacheLRUByteCapTTLAndSingleflight(t *testing.T) {
-	now := time.Now()
-	c := newVisualCache(100, 10, 5*time.Minute)
-	c.nowFn = func() time.Time { return now }
-
-	mkImg := func(n int) media.PreparedImage {
-		return media.PreparedImage{JPEGBytes: bytes.Repeat([]byte("a"), n), Width: 100, Height: 100, OriginalFormat: "JPEG"}
-	}
-
-	// Singleflight deduplicates concurrent callers.
-	var calls atomic.Int32
-	gate := make(chan struct{})
-	var wg sync.WaitGroup
-	for i := 0; i < 6; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			img, _, err := c.getOrCompute(context.Background(), "u1", func(context.Context) (media.PreparedImage, error) {
-				calls.Add(1)
-				<-gate
-				return mkImg(60), nil
-			})
-			if err != nil || len(img.JPEGBytes) != 60 {
-				t.Errorf("unexpected result: len=%d err=%v", len(img.JPEGBytes), err)
-			}
-		}()
-	}
-	time.Sleep(15 * time.Millisecond)
-	close(gate)
-	wg.Wait()
-	if calls.Load() != 1 {
-		t.Fatalf("expected 1 singleflight call, got %d", calls.Load())
-	}
-
-	// Byte-cap LRU eviction: u1(60B) + u2(60B) > 100B evicts u1.
-	_, _, err := c.getOrCompute(context.Background(), "u2", func(context.Context) (media.PreparedImage, error) {
-		return mkImg(60), nil
+	// Empty assets returns found=false and store_url cleanly.
+	hEmpty, err := NewHandler(Deps{
+		SearchEngine: &multiVisualEngine{assets: nil},
+		BearerToken:  "valid-secret-mcp-token-9999",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := c.get("u1"); ok {
-		t.Fatal("expected u1 evicted by byte cap")
+	req2 := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"inspect_title_visuals","arguments":{"appid":730}}}`,
+	))
+	req2.Header.Set("Authorization", "Bearer valid-secret-mcp-token-9999")
+	rec2 := httptest.NewRecorder()
+	hEmpty.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("unexpected empty status: %d %s", rec2.Code, rec2.Body.String())
 	}
-	if _, ok := c.get("u2"); !ok {
-		t.Fatal("expected u2 retained")
+	var resp2 struct {
+		Result callToolResult `json:"result"`
 	}
-
-	// TTL expiration removes stale entry.
-	now = now.Add(6 * time.Minute)
-	if _, ok := c.get("u2"); ok {
-		t.Fatal("expected u2 expired after TTL")
+	if err := json.Unmarshal(rec2.Body.Bytes(), &resp2); err != nil || len(resp2.Result.Content) != 1 {
+		t.Fatalf("unexpected empty rpc response: %v %s", err, rec2.Body.String())
 	}
-
-	// Overwrite updates totalBytes accounting accurately.
-	c.mu.Lock()
-	c.putLocked("u_ow", mkImg(40), now)
-	c.putLocked("u_ow", mkImg(70), now)
-	gotBytes := c.totalBytes
-	c.mu.Unlock()
-	if gotBytes != 70 {
-		t.Fatalf("expected totalBytes=70 after overwrite, got %d", gotBytes)
+	var emptyPayload struct {
+		Found          bool   `json:"found"`
+		StoreURL       string `json:"store_url"`
+		ImagesReturned int    `json:"images_returned"`
 	}
-
-	// Leader cancellation must not poison a waiting follower.
-	leaderCtx, cancelLeader := context.WithCancel(context.Background())
-	defer cancelLeader()
-	started := make(chan struct{})
-	var lCalls atomic.Int32
-	var wg2 sync.WaitGroup
-	wg2.Add(2)
-	go func() {
-		defer wg2.Done()
-		_, _, _ = c.getOrCompute(leaderCtx, "u_cancel", func(ctx context.Context) (media.PreparedImage, error) {
-			lCalls.Add(1)
-			close(started)
-			<-ctx.Done()
-			return media.PreparedImage{}, ctx.Err()
-		})
-	}()
-	var fImg media.PreparedImage
-	var fErr error
-	go func() {
-		defer wg2.Done()
-		<-started
-		fImg, _, fErr = c.getOrCompute(context.Background(), "u_cancel", func(context.Context) (media.PreparedImage, error) {
-			lCalls.Add(1)
-			return mkImg(25), nil
-		})
-	}()
-	<-started
-	time.Sleep(10 * time.Millisecond)
-	cancelLeader()
-	wg2.Wait()
-	if fErr != nil || len(fImg.JPEGBytes) != 25 || lCalls.Load() != 2 {
-		t.Fatalf("follower failed after leader cancel: len=%d err=%v calls=%d", len(fImg.JPEGBytes), fErr, lCalls.Load())
+	if err := json.Unmarshal([]byte(resp2.Result.Content[0].Text), &emptyPayload); err != nil {
+		t.Fatal(err)
 	}
-
-	// Panic inside compute cleans up inflight without deadlocking subsequent callers.
-	func() {
-		defer func() { _ = recover() }()
-		_, _, _ = c.getOrCompute(context.Background(), "u_panic", func(context.Context) (media.PreparedImage, error) {
-			panic("boom")
-		})
-	}()
-	img, _, err := c.getOrCompute(context.Background(), "u_panic", func(context.Context) (media.PreparedImage, error) {
-		return mkImg(20), nil
-	})
-	if err != nil || len(img.JPEGBytes) != 20 {
-		t.Fatalf("expected clean recovery after panic, len=%d err=%v", len(img.JPEGBytes), err)
+	if emptyPayload.Found || emptyPayload.ImagesReturned != 0 || emptyPayload.StoreURL != "https://store.steampowered.com/app/730/" {
+		t.Fatalf("unexpected empty payload: %+v", emptyPayload)
 	}
 }

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/subtle"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,29 +12,20 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
-	"steam.cubus.sh/internal/media"
 	"steam.cubus.sh/internal/models"
 	"steam.cubus.sh/internal/search"
 )
 
 const (
-	ProtocolVersion               = "2025-03-26"
-	ServerName                    = "steam-cubus"
-	ServerVersion                 = "0.1.0"
-	MinMCPTokenLen                = 16
-	MaxMCPRequestBodyBytes  int64 = 1 * 1024 * 1024 // 1 MiB
-	MaxQueryChars                 = 500
-	MaxVisualImages               = 6
-	MaxVisualDownloadBytes  int64 = 10 * 1024 * 1024 // 10 MiB
-	MaxVisualEdgePx               = 1024
-	MaxEncodedImageBytes          = 512 * 1024      // 512 KiB
-	MaxTotalVisualBytes           = 2 * 1024 * 1024 // 2 MiB
-	InspectVisualsTimeout          = 15 * time.Second
-	PerImageVisualTimeout          = 6 * time.Second
-	MaxConcurrentVisualInspections = 8
+	ProtocolVersion              = "2025-03-26"
+	ServerName                   = "steam-cubus"
+	ServerVersion                = "0.1.0"
+	MinMCPTokenLen               = 16
+	MaxMCPRequestBodyBytes int64 = 1 * 1024 * 1024 // 1 MiB
+	MaxQueryChars                = 500
+	MaxVisualImages              = 6
 )
 
 const serverInstructions = "Steam catalog multimodal discovery engine for steam.cubus.sh. " +
@@ -43,12 +33,8 @@ const serverInstructions = "Steam catalog multimodal discovery engine for steam.
 	"(2) when a reference title is known, prefer find_similar_titles with channels=['text','visual','audio'] and include_valve_graph=true; " +
 	"(3) use search_titles combining text_query + structured filters, add visual_query for art style/atmosphere or indie discovery, " +
 	"and add audio_query ONLY when music/sound/audio mood is explicitly requested (omit audio_query for purely mechanical queries to avoid genre drift); " +
-	"(4) verify top candidates with get_title_details (reviews/achievements/patch notes) and inspect_title_visuals (screenshots/GIFs) before recommending."
-
-// MediaDownloader abstracts Steam CDN fetching for inspect_title_visuals.
-type MediaDownloader interface {
-	FetchBytes(ctx context.Context, rawURL string, maxBytes int64) ([]byte, string, error)
-}
+	"(4) verify top candidates with get_title_details (reviews/achievements/patch notes) and inspect_title_visuals (verified Steam CDN image URLs + store link) before recommending; " +
+	"if your client environment has image-fetching or browser tools, open the returned Steam CDN screenshot/GIF URLs directly to inspect art style and UI; otherwise rely on visual_query/reviews and include the screenshot/store links for the user."
 
 // ValidateBearerToken checks optional MCP_BEARER_TOKEN (empty = disabled fail-closed).
 func ValidateBearerToken(raw string) (string, error) {
@@ -74,7 +60,6 @@ func ValidateBearerToken(raw string) (string, error) {
 // Deps configures the Streamable HTTP MCP handler.
 type Deps struct {
 	SearchEngine        search.Engine
-	MediaFetcher        MediaDownloader
 	BearerToken         string
 	OAuthVerifier       func(ctx context.Context, rawToken string) (bool, error)
 	ResourceMetadataURL string
@@ -84,10 +69,8 @@ type Deps struct {
 
 // Handler serves JSON-RPC 2.0 Streamable HTTP MCP (2025-03-26) with fail-closed Bearer auth.
 type Handler struct {
-	deps        Deps
-	token       []byte
-	visualSem   chan struct{}
-	visualCache *visualCache
+	deps  Deps
+	token []byte
 }
 
 func NewHandler(deps Deps) (*Handler, error) {
@@ -96,10 +79,8 @@ func NewHandler(deps Deps) (*Handler, error) {
 		return nil, err
 	}
 	return &Handler{
-		deps:        deps,
-		token:       []byte(validated),
-		visualSem:   make(chan struct{}, MaxConcurrentVisualInspections),
-		visualCache: newVisualCache(defaultVisualCacheMaxBytes, defaultVisualCacheMaxEntries, defaultVisualCacheTTL),
+		deps:  deps,
+		token: []byte(validated),
 	}, nil
 }
 
@@ -588,160 +569,33 @@ func (h *Handler) toolInspectTitleVisuals(ctx context.Context, rawArgs json.RawM
 		slog.Error("MCP inspect_title_visuals DB lookup failed", "err", err)
 		return toolError("failed to lookup visual assets"), []any{"appid", appid}
 	}
+	storeURL := fmt.Sprintf("https://store.steampowered.com/app/%d/", appid)
 	if len(assets) == 0 {
 		return jsonTextResult(map[string]any{
 			"appid":           appid,
 			"found":           false,
+			"store_url":       storeURL,
 			"images_returned": 0,
+			"images":          []map[string]any{},
 			"message":         "No verified Steam CDN visual assets found for this appid.",
-		}), []any{"appid", appid, "assets", 0, "images", 0}
+		}), []any{"appid", appid, "images", 0}
 	}
 
-	type assetOutcome struct {
-		prep      media.PreparedImage
-		fromCache bool
-		err       error
-		timedOut  bool
-	}
-	outcomes := make([]assetOutcome, len(assets))
-	uncachedIdx := make([]int, 0, len(assets))
+	images := make([]map[string]any, 0, len(assets))
 	for i, asset := range assets {
-		if h.visualCache != nil {
-			if cached, ok := h.visualCache.get(asset.URL); ok {
-				outcomes[i] = assetOutcome{prep: cached, fromCache: true}
-				continue
-			}
-		}
-		uncachedIdx = append(uncachedIdx, i)
-	}
-
-	var cdnMS int64
-	if len(uncachedIdx) > 0 {
-		if h.deps.MediaFetcher == nil {
-			return toolError("visual media fetcher unavailable"), []any{"appid", appid, "assets", len(assets)}
-		}
-		inspectCtx, cancel := context.WithTimeout(ctx, InspectVisualsTimeout)
-		defer cancel()
-
-		// Acquire bounded concurrency semaphore only when external CDN fetches are required.
-		select {
-		case h.visualSem <- struct{}{}:
-			defer func() { <-h.visualSem }()
-		case <-inspectCtx.Done():
-			if ctx.Err() != nil {
-				return toolError("visual inspection cancelled"), []any{"appid", appid, "assets", len(assets), "cancelled", true}
-			}
-			return toolError("visual inspection queue timeout"), []any{"appid", appid, "assets", len(assets), "queue_timeout", true}
-		}
-
-		cdnStart := time.Now()
-		var wg sync.WaitGroup
-		for _, idx := range uncachedIdx {
-			wg.Add(1)
-			go func(i int, asset models.VisualAsset) {
-				defer wg.Done()
-				defer func() {
-					if r := recover(); r != nil {
-						slog.Error("MCP inspect_title_visuals worker panicked", "appid", appid, "panic", r)
-						outcomes[i] = assetOutcome{err: errors.New("visual processing panicked")}
-					}
-				}()
-				assetCtx, assetCancel := context.WithTimeout(inspectCtx, PerImageVisualTimeout)
-				defer assetCancel()
-
-				compute := func(c context.Context) (media.PreparedImage, error) {
-					rawBytes, _, fetchErr := h.deps.MediaFetcher.FetchBytes(c, asset.URL, MaxVisualDownloadBytes)
-					if fetchErr != nil {
-						return media.PreparedImage{}, fetchErr
-					}
-					return media.PrepareVisualImage(rawBytes, MaxVisualEdgePx, MaxEncodedImageBytes)
-				}
-
-				var (
-					prep      media.PreparedImage
-					fromCache bool
-					fetchErr  error
-				)
-				if h.visualCache != nil {
-					prep, fromCache, fetchErr = h.visualCache.getOrCompute(assetCtx, asset.URL, compute)
-				} else {
-					prep, fetchErr = compute(assetCtx)
-				}
-				outcomes[i] = assetOutcome{
-					prep:      prep,
-					fromCache: fromCache,
-					err:       fetchErr,
-					timedOut:  fetchErr != nil && (errors.Is(fetchErr, context.DeadlineExceeded) || assetCtx.Err() != nil),
-				}
-			}(idx, assets[idx])
-		}
-		wg.Wait()
-		cdnMS = time.Since(cdnStart).Milliseconds()
-	}
-
-	imageBlocks := make([]contentBlock, 0, len(assets))
-	includedMeta := make([]map[string]any, 0, len(assets))
-	skippedMeta := make([]map[string]string, 0)
-	totalEncoded := 0
-	cacheHits := 0
-
-	for i, asset := range assets {
-		out := outcomes[i]
-		if out.fromCache {
-			cacheHits++
-		}
-		if out.err != nil {
-			reason := out.err.Error()
-			if out.timedOut {
-				reason = "inspection_timeout"
-			} else if len(reason) > 180 {
-				reason = reason[:180]
-			}
-			skippedMeta = append(skippedMeta, map[string]string{"kind": asset.Kind, "url": asset.URL, "reason": reason})
-			continue
-		}
-		if totalEncoded >= MaxTotalVisualBytes || totalEncoded+len(out.prep.JPEGBytes) > MaxTotalVisualBytes {
-			skippedMeta = append(skippedMeta, map[string]string{"kind": asset.Kind, "url": asset.URL, "reason": "payload_budget_exceeded"})
-			continue
-		}
-
-		totalEncoded += len(out.prep.JPEGBytes)
-		includedMeta = append(includedMeta, map[string]any{
-			"index":           len(imageBlocks),
-			"kind":            asset.Kind,
-			"url":             asset.URL,
-			"width":           out.prep.Width,
-			"height":          out.prep.Height,
-			"original_format": out.prep.OriginalFormat,
-			"encoded_bytes":   len(out.prep.JPEGBytes),
-		})
-		imageBlocks = append(imageBlocks, contentBlock{
-			Type:     "image",
-			Data:     base64.StdEncoding.EncodeToString(out.prep.JPEGBytes),
-			MimeType: "image/jpeg",
+		images = append(images, map[string]any{
+			"index": i,
+			"kind":  asset.Kind,
+			"url":   asset.URL,
 		})
 	}
-
-	summary := map[string]any{
-		"appid":               appid,
-		"found":               true,
-		"images_returned":     len(imageBlocks),
-		"total_encoded_bytes": totalEncoded,
-		"images":              includedMeta,
-		"skipped":             skippedMeta,
-	}
-	summaryBytes, _ := json.Marshal(summary)
-	blocks := make([]contentBlock, 0, 1+len(imageBlocks))
-	blocks = append(blocks, contentBlock{Type: "text", Text: string(summaryBytes)})
-	blocks = append(blocks, imageBlocks...)
-	return callToolResult{Content: blocks}, []any{
-		"appid", appid,
-		"assets", len(assets),
-		"images", len(imageBlocks),
-		"cache_hits", cacheHits,
-		"skipped", len(skippedMeta),
-		"cdn_ms", cdnMS,
-	}
+	return jsonTextResult(map[string]any{
+		"appid":           appid,
+		"found":           true,
+		"store_url":       storeURL,
+		"images_returned": len(images),
+		"images":          images,
+	}), []any{"appid", appid, "images", len(images)}
 }
 
 func (h *Handler) toolGetCatalogStats(ctx context.Context) (callToolResult, []any) {
@@ -961,7 +815,7 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "inspect_title_visuals",
-			"description": "Fetch verified Steam CDN screenshots/GIFs (SSRF-safe, downscaled <=1024px) for visual inspection.",
+			"description": "Return verified Steam CDN screenshot/GIF/header URLs and the Steam store link for a title. If your client environment can fetch/view image URLs directly, open them to inspect art style and UI.",
 			"inputSchema": map[string]any{
 				"type":     "object",
 				"required": []string{"appid"},
