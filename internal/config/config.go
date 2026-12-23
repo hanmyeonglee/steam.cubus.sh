@@ -56,14 +56,17 @@ type Config struct {
 	CrawlerEnabledDefault           bool
 
 	// Server & Auth
-	PublicBaseURL  string
-	PublicHost     string
-	PublicPort     int
-	AdminPort      int
-	AdminBindCIDR  string
-	AdminAllowCIDR string
-	AdminAPIToken  string // secret
-	MCPBearerToken string // secret
+	PublicBaseURL     string
+	PublicHost        string
+	PublicPort        int
+	AdminPort         int
+	AdminBindCIDR     string
+	AdminAllowCIDR    string
+	AdminAPIToken     string // secret
+	MCPBearerToken    string // secret
+	MCPAllowAnonymous bool
+	MCPGlobalRatePS   int
+	MCPGlobalBurst    int
 
 	// Background Embedder & Media
 	EmbedderEnabledDefault  bool
@@ -104,6 +107,9 @@ func Default() Config {
 		PublicHost:                      "0.0.0.0",
 		PublicPort:                      DefaultPublicPort,
 		AdminPort:                       DefaultAdminPort,
+		MCPAllowAnonymous:               false,
+		MCPGlobalRatePS:                 120,
+		MCPGlobalBurst:                  240,
 		EmbedderEnabledDefault:          false,
 		EmbedderTextBatchSize:           32,
 		EmbedderVisualBatchSize:         8,
@@ -233,6 +239,15 @@ func Load(getenv func(string) string) (Config, error) {
 	cfg.AdminAllowCIDR = strings.TrimSpace(getenv("ADMIN_ALLOW_CIDR"))
 	cfg.AdminAPIToken = strings.TrimSpace(getenv("ADMIN_API_TOKEN"))
 	cfg.MCPBearerToken = strings.TrimSpace(getenv("MCP_BEARER_TOKEN"))
+	if cfg.MCPAllowAnonymous, err = parseBool(getenv, "MCP_ALLOW_ANONYMOUS", false); err != nil {
+		return Config{}, err
+	}
+	if cfg.MCPGlobalRatePS, err = parseInt(getenv, "MCP_GLOBAL_RATE_PER_SEC", 120, 1, 10_000); err != nil {
+		return Config{}, err
+	}
+	if cfg.MCPGlobalBurst, err = parseInt(getenv, "MCP_GLOBAL_BURST", 240, 5, 50_000); err != nil {
+		return Config{}, err
+	}
 
 	if cfg.EmbedderEnabledDefault, err = parseBool(getenv, "EMBEDDER_ENABLED_DEFAULT", false); err != nil {
 		return Config{}, err
@@ -305,6 +320,9 @@ func (c Config) MarshalJSON() ([]byte, error) {
 		"steam_web_api_key":  redactState(c.SteamWebAPIKey),
 		"admin_api_token":    redactState(c.AdminAPIToken),
 		"mcp_bearer_token":   redactState(c.MCPBearerToken),
+		"mcp_allow_anon":     c.MCPAllowAnonymous,
+		"mcp_global_rate_ps": c.MCPGlobalRatePS,
+		"mcp_global_burst":   c.MCPGlobalBurst,
 		"db_pool_min_conns":  c.DBPoolMinConns,
 		"db_pool_max_conns":  c.DBPoolMaxConns,
 		"text_model":         c.TextModel,

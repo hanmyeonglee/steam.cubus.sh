@@ -188,6 +188,26 @@ func (c *Client) Available() bool {
 	return c != nil && c.baseURL != ""
 }
 
+// Ping checks gpu-worker /healthz with a short 2-second timeout.
+func (c *Client) Ping(ctx context.Context) bool {
+	if !c.Available() {
+		return false
+	}
+	pingCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(pingCtx, http.MethodGet, c.baseURL+"/healthz", nil)
+	if err != nil {
+		return false
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return false
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	resp.Body.Close()
+	return resp.StatusCode == http.StatusOK
+}
+
 func (c *Client) ModelIDs() (string, string, string) {
 	if c == nil {
 		return "bge-m3", "siglip2", "clap"

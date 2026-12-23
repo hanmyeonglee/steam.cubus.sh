@@ -8,8 +8,6 @@ import (
 	"embed"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
-	"io"
 	"io/fs"
 	"log/slog"
 	"math"
@@ -22,6 +20,7 @@ import (
 	"time"
 
 	"steam.cubus.sh/internal/auth"
+	"steam.cubus.sh/internal/mcp"
 	"steam.cubus.sh/internal/models"
 	"steam.cubus.sh/internal/search"
 )
@@ -30,26 +29,15 @@ import (
 var staticFS embed.FS
 
 const (
-	MaxSearchBodyBytes  int64 = 32 << 10 // 32 KiB
-	MaxQueryChars             = 500
-	MaxRateLimitEntries       = 10_000
+	MaxRateLimitEntries = 10_000
+	healthCacheTTL      = 3 * time.Second
 )
 
-// PublicCSP matches the strict Content-Security-Policy for steam.cubus.sh.
+// PublicCSP matches the strict Content-Security-Policy for the steam.cubus.sh intro & health portal.
 const PublicCSP = "default-src 'self'; " +
 	"script-src 'self'; " +
 	"style-src 'self'; " +
-	"img-src 'self' " +
-	"https://shared.fastly.steamstatic.com " +
-	"https://shared.akamai.steamstatic.com " +
-	"https://clan.fastly.steamstatic.com " +
-	"https://cdn.akamai.steamstatic.com " +
-	"https://cdn.cloudflare.steamstatic.com " +
-	"https://steamcdn-a.akamaihd.net " +
-	"https://steamstore-a.akamaihd.net " +
-	"https://steamuserimages-a.akamaihd.net " +
-	"https://media.st.dl.eccdnx.com " +
-	"data:; " +
+	"img-src 'self' data:; " +
 	"connect-src 'self'; " +
 	"font-src 'self'; " +
 	"object-src 'none'; " +
@@ -123,7 +111,7 @@ type bucketEntry struct {
 	lastTS time.Time
 }
 
-// BoundedIPRateLimiter is a thread-safe LRU-bounded per-IP token bucket limiter.
+// BoundedIPRateLimiter is a thread-safe LRU-bounded per-IP token bucket limiter for non-MCP public endpoints.
 type BoundedIPRateLimiter struct {
 	mu           sync.Mutex
 	capacity     float64
@@ -227,16 +215,58 @@ func (l *BoundedIPRateLimiter) Allow(key string) (bool, int) {
 	return true, 0
 }
 
-// DBPinger checks PostgreSQL health for /healthz.
+// DBPinger checks PostgreSQL health for /healthz and /api/v1/health.
 type DBPinger interface {
 	Ping(ctx context.Context) bool
+}
+
+// GPUPinger checks centralized gpu-worker reachability for /api/v1/health.
+type GPUPinger interface {
+	Ping(ctx context.Context) bool
+}
+
+// PublicHealthResponse is the non-sensitive payload returned by GET /api/v1/health.
+type PublicHealthResponse struct {
+	Status        string               `json:"status"`
+	CheckedAt     string               `json:"checked_at"`
+	UptimeSeconds int64                `json:"uptime_seconds"`
+	MCPEndpoint   string               `json:"mcp_endpoint"`
+	AuthMode      string               `json:"auth_mode"`
+	Components    PublicComponents     `json:"components"`
+	RateLimit     *mcp.RateLimitStatus `json:"rate_limit,omitempty"`
+	Catalog       *PublicCatalogHealth `json:"catalog,omitempty"`
+}
+
+type PublicComponents struct {
+	Database string             `json:"database"`
+	GPU      string             `json:"gpu_worker"`
+	Crawler  PublicWorkerHealth `json:"crawler"`
+	Embedder PublicWorkerHealth `json:"embedder"`
+}
+
+type PublicWorkerHealth struct {
+	Phase   string `json:"phase"`
+	Enabled bool   `json:"enabled"`
+}
+
+type PublicCatalogHealth struct {
+	TotalTitles          int `json:"total_titles"`
+	TextEmbedded         int `json:"text_embedded"`
+	VisualEmbeddedTitles int `json:"visual_embedded_titles"`
+	VisualEmbeddedFrames int `json:"visual_embedded_frames"`
+	AudioEmbedded        int `json:"audio_embedded"`
+	ReviewsCount         int `json:"reviews_count"`
+	TagsCount            int `json:"tags_count"`
 }
 
 // Deps wires dependencies for the public HTTP server (:8000).
 type Deps struct {
 	DB                DBPinger
+	GPUPinger         GPUPinger
+	GPUConfigured     bool
 	SearchEngine      search.Engine
 	MCPHandler        http.Handler
+	MCPHealthStatus   func() mcp.HealthSnapshot
 	AuthStore         auth.Store
 	OAuthServer       *auth.OAuthServer
 	SessionManager    *auth.SessionManager
@@ -244,35 +274,26 @@ type Deps struct {
 	PublicBaseURL     string
 	GetCrawlerStatus  func() models.CrawlerStatus
 	GetEmbedderStatus func() models.EmbedderStatus
-	SearchLimiter     *BoundedIPRateLimiter
 	ReadLimiter       *BoundedIPRateLimiter
-	MCPLimiter        *BoundedIPRateLimiter
 	TrustProxyHeaders bool
 }
 
-type searchRequestBody struct {
-	TextQuery   *string              `json:"text_query"`
-	VisualQuery *string              `json:"visual_query"`
-	AudioQuery  *string              `json:"audio_query"`
-	Filters     models.SearchFilters `json:"filters"`
-	Limit       *int                 `json:"limit"`
-	Offset      *int                 `json:"offset"`
+type cachedHealth struct {
+	mu      sync.Mutex
+	expires time.Time
+	dbOK    bool
+	gpuOK   bool
+	stats   *models.CatalogStats
 }
 
-// NewHandler constructs the public HTTP handler with embedded strict-CSP static UI,
-// REST API, bounded IP rate limiters, and direct /mcp dispatch (no 307 redirect).
+// NewHandler constructs the public HTTP handler with the intro/health portal,
+// /api/v1/health & /api/v1/stats, OAuth 2.1 endpoints, and direct /mcp dispatch
+// governed exclusively by MCP's global cost-based rate limiter (no per-IP MCP limit).
 func NewHandler(deps Deps) http.Handler {
-	searchLimiter := deps.SearchLimiter
-	if searchLimiter == nil {
-		searchLimiter = NewBoundedIPRateLimiter(30, time.Minute, MaxRateLimitEntries, nil)
-	}
+	startedAt := time.Now()
 	readLimiter := deps.ReadLimiter
 	if readLimiter == nil {
 		readLimiter = NewBoundedIPRateLimiter(120, time.Minute, MaxRateLimitEntries, nil)
-	}
-	mcpLimiter := deps.MCPLimiter
-	if mcpLimiter == nil {
-		mcpLimiter = NewBoundedIPRateLimiter(60, time.Minute, MaxRateLimitEntries, nil)
 	}
 
 	enforceLimit := func(w http.ResponseWriter, r *http.Request, lim *BoundedIPRateLimiter) bool {
@@ -347,185 +368,150 @@ func NewHandler(deps Deps) http.Handler {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "unhealthy"})
 	})
 
-	// POST /api/v1/search
-	mux.HandleFunc("POST /api/v1/search", func(w http.ResponseWriter, r *http.Request) {
-		if !enforceLimit(w, r, searchLimiter) {
-			return
+	var hCache cachedHealth
+	readCachedProbes := func(ctx context.Context) (bool, bool, *models.CatalogStats) {
+		now := time.Now()
+		hCache.mu.Lock()
+		if now.Before(hCache.expires) {
+			dbOK, gpuOK, st := hCache.dbOK, hCache.gpuOK, hCache.stats
+			hCache.mu.Unlock()
+			return dbOK, gpuOK, st
 		}
-		w.Header().Set("Cache-Control", "no-store")
+		hCache.mu.Unlock()
 
-		raw, status, errMsg := readBoundedBody(r, MaxSearchBodyBytes)
-		if errMsg != "" {
-			writeJSON(w, status, map[string]string{"detail": errMsg})
-			return
-		}
+		dbOK := deps.DB != nil && deps.DB.Ping(ctx)
+		gpuOK := deps.GPUConfigured && deps.GPUPinger != nil && deps.GPUPinger.Ping(ctx)
 
-		var body searchRequestBody
-		if len(bytes.TrimSpace(raw)) > 0 {
-			dec := json.NewDecoder(bytes.NewReader(raw))
-			dec.DisallowUnknownFields()
-			if err := dec.Decode(&body); err != nil {
-				writeJSON(w, http.StatusBadRequest, map[string]string{"detail": "Invalid JSON request body."})
-				return
+		var stCopy *models.CatalogStats
+		if dbOK && deps.SearchEngine != nil {
+			cs := models.CrawlerStatus{Phase: "idle"}
+			if deps.GetCrawlerStatus != nil {
+				cs = deps.GetCrawlerStatus()
 			}
-			var extra any
-			if err := dec.Decode(&extra); err != io.EOF {
-				writeJSON(w, http.StatusBadRequest, map[string]string{"detail": "Invalid JSON request body."})
-				return
+			es := models.EmbedderStatus{}
+			if deps.GetEmbedderStatus != nil {
+				es = deps.GetEmbedderStatus()
+			}
+			if st, err := deps.SearchEngine.GetCatalogStats(ctx, cs, es); err == nil {
+				st.Crawler.LastError = ""
+				st.Embedder.LastError = ""
+				stCopy = &st
+			} else {
+				slog.Warn("public health catalog stats lookup failed", "err", err)
 			}
 		}
 
-		tq := derefString(body.TextQuery)
-		vq := derefString(body.VisualQuery)
-		aq := derefString(body.AudioQuery)
-		if len([]rune(tq)) > MaxQueryChars || len([]rune(vq)) > MaxQueryChars || len([]rune(aq)) > MaxQueryChars {
-			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"detail": "Query length exceeds 500 characters."})
-			return
-		}
-		if err := body.Filters.NormalizeAndValidate(); err != nil {
-			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"detail": err.Error()})
-			return
-		}
-		limit := 20
-		if body.Limit != nil {
-			if *body.Limit < 1 || *body.Limit > search.MaxSearchLimit {
-				writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"detail": "limit out of range"})
-				return
-			}
-			limit = *body.Limit
-		}
-		offset := 0
-		if body.Offset != nil {
-			if *body.Offset < 0 || *body.Offset > search.MaxSearchOffset {
-				writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"detail": "offset out of range"})
-				return
-			}
-			offset = *body.Offset
-		}
+		hCache.mu.Lock()
+		hCache.dbOK = dbOK
+		hCache.gpuOK = gpuOK
+		hCache.stats = stCopy
+		hCache.expires = time.Now().Add(healthCacheTTL)
+		hCache.mu.Unlock()
+		return dbOK, gpuOK, stCopy
+	}
 
-		res, err := deps.SearchEngine.SearchTitles(r.Context(), search.SearchParams{
-			TextQuery:   tq,
-			VisualQuery: vq,
-			AudioQuery:  aq,
-			Filters:     &body.Filters,
-			Limit:       limit,
-			Offset:      offset,
-		})
-		if err != nil {
-			slog.Error("POST /api/v1/search failed", "err", err)
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"detail": "Internal server error."})
-			return
-		}
-		writeJSON(w, http.StatusOK, res)
-	})
+	mcpEndpoint := strings.TrimRight(strings.TrimSpace(deps.PublicBaseURL), "/") + "/mcp"
+	if mcpEndpoint == "/mcp" {
+		mcpEndpoint = "https://steam.cubus.sh/mcp"
+	}
 
-	// GET /api/v1/search
-	mux.HandleFunc("GET /api/v1/search", func(w http.ResponseWriter, r *http.Request) {
-		if !enforceLimit(w, r, searchLimiter) {
-			return
-		}
-		w.Header().Set("Cache-Control", "no-store")
-		q := r.URL.Query()
-
-		tq := q.Get("text_query")
-		if tq == "" {
-			tq = q.Get("q")
-		}
-		vq := q.Get("visual_query")
-		aq := q.Get("audio_query")
-		if len([]rune(tq)) > MaxQueryChars || len([]rune(vq)) > MaxQueryChars || len([]rune(aq)) > MaxQueryChars {
-			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"detail": "Query length exceeds 500 characters."})
-			return
-		}
-
-		filters, limit, offset, err := parseSearchQueryParams(q)
-		if err != nil {
-			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"detail": err.Error()})
-			return
-		}
-		res, err := deps.SearchEngine.SearchTitles(r.Context(), search.SearchParams{
-			TextQuery:   tq,
-			VisualQuery: vq,
-			AudioQuery:  aq,
-			Filters:     filters,
-			Limit:       limit,
-			Offset:      offset,
-		})
-		if err != nil {
-			slog.Error("GET /api/v1/search failed", "err", err)
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"detail": "Internal server error."})
-			return
-		}
-		writeJSON(w, http.StatusOK, res)
-	})
-
-	// GET /api/v1/titles/{appid}
-	mux.HandleFunc("GET /api/v1/titles/{appid}", func(w http.ResponseWriter, r *http.Request) {
+	// GET /api/v1/health (public status & live MCP global budget telemetry)
+	mux.HandleFunc("GET /api/v1/health", func(w http.ResponseWriter, r *http.Request) {
 		if !enforceLimit(w, r, readLimiter) {
 			return
 		}
 		w.Header().Set("Cache-Control", "no-store")
-		appid, err := parsePathAppID(r.PathValue("appid"))
-		if err != nil {
-			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"detail": err.Error()})
-			return
-		}
-		details, err := deps.SearchEngine.GetTitleDetails(r.Context(), appid)
-		if err != nil {
-			slog.Error("GET /api/v1/titles/{appid} failed", "appid", appid, "err", err)
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"detail": "Internal server error."})
-			return
-		}
-		if details == nil {
-			writeJSON(w, http.StatusNotFound, map[string]string{"detail": "Title not found."})
-			return
-		}
-		writeJSON(w, http.StatusOK, details)
-	})
 
-	// GET /api/v1/titles/{appid}/similar
-	mux.HandleFunc("GET /api/v1/titles/{appid}/similar", func(w http.ResponseWriter, r *http.Request) {
-		if !enforceLimit(w, r, searchLimiter) {
-			return
+		dbOK, gpuOK, st := readCachedProbes(r.Context())
+		dbState := "unhealthy"
+		if dbOK {
+			dbState = "ok"
 		}
-		w.Header().Set("Cache-Control", "no-store")
-		appid, err := parsePathAppID(r.PathValue("appid"))
-		if err != nil {
-			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"detail": err.Error()})
-			return
-		}
-		q := r.URL.Query()
-		channels := parseChannelsParam(q["channels"])
-		includeValve := true
-		if raw := strings.TrimSpace(q.Get("include_valve_graph")); raw != "" {
-			if b, err := parseBoolParam(raw); err == nil {
-				includeValve = b
+		gpuState := "disabled"
+		if deps.GPUConfigured {
+			if gpuOK {
+				gpuState = "ok"
 			} else {
-				writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"detail": "invalid include_valve_graph"})
-				return
+				gpuState = "degraded"
 			}
-		}
-		limit := 20
-		if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
-			v, err := strconv.Atoi(raw)
-			if err != nil || v < 1 || v > search.MaxSearchLimit {
-				writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"detail": "limit out of range"})
-				return
-			}
-			limit = v
 		}
 
-		res, err := deps.SearchEngine.FindSimilarTitles(r.Context(), strconv.FormatInt(appid, 10), channels, includeValve, limit)
-		if err != nil {
-			slog.Error("GET /api/v1/titles/{appid}/similar failed", "appid", appid, "err", err)
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"detail": "Internal server error."})
-			return
+		cs := models.CrawlerStatus{Phase: "idle"}
+		if deps.GetCrawlerStatus != nil {
+			cs = deps.GetCrawlerStatus()
 		}
-		if res == nil {
-			writeJSON(w, http.StatusNotFound, map[string]string{"detail": "Title not found."})
-			return
+		if cs.Phase == "" {
+			cs.Phase = "idle"
 		}
-		writeJSON(w, http.StatusOK, res)
+		es := models.EmbedderStatus{}
+		if deps.GetEmbedderStatus != nil {
+			es = deps.GetEmbedderStatus()
+		}
+		embedPhase := "idle"
+		if es.ActiveChannel != nil && strings.TrimSpace(*es.ActiveChannel) != "" {
+			embedPhase = strings.TrimSpace(*es.ActiveChannel)
+		} else if es.Running {
+			embedPhase = "running"
+		}
+
+		overall := "ok"
+		if !dbOK {
+			overall = "unhealthy"
+		} else if deps.GPUConfigured && !gpuOK {
+			overall = "degraded"
+		}
+
+		authMode := "oauth_or_bearer"
+		var rlStatus *mcp.RateLimitStatus
+		if deps.MCPHealthStatus != nil {
+			snap := deps.MCPHealthStatus()
+			if snap.AllowAnonymous {
+				authMode = "public"
+			}
+			rl := snap.RateLimit
+			rlStatus = &rl
+			if overall == "ok" && rl.LoadState == "saturated" {
+				overall = "degraded"
+			}
+		}
+
+		resp := PublicHealthResponse{
+			Status:        overall,
+			CheckedAt:     time.Now().UTC().Format(time.RFC3339),
+			UptimeSeconds: int64(time.Since(startedAt).Seconds()),
+			MCPEndpoint:   mcpEndpoint,
+			AuthMode:      authMode,
+			Components: PublicComponents{
+				Database: dbState,
+				GPU:      gpuState,
+				Crawler: PublicWorkerHealth{
+					Phase:   cs.Phase,
+					Enabled: st != nil && st.RuntimeSettings.CrawlerEnabled,
+				},
+				Embedder: PublicWorkerHealth{
+					Phase:   embedPhase,
+					Enabled: st != nil && st.RuntimeSettings.EmbedderEnabled,
+				},
+			},
+			RateLimit: rlStatus,
+		}
+		if st != nil {
+			resp.Catalog = &PublicCatalogHealth{
+				TotalTitles:          st.TotalTitles,
+				TextEmbedded:         st.TextEmbedded,
+				VisualEmbeddedTitles: st.VisualEmbeddedTitles,
+				VisualEmbeddedFrames: st.VisualEmbeddedFrames,
+				AudioEmbedded:        st.AudioEmbedded,
+				ReviewsCount:         st.ReviewsCount,
+				TagsCount:            st.TagsCount,
+			}
+		}
+
+		httpStatus := http.StatusOK
+		if !dbOK {
+			httpStatus = http.StatusServiceUnavailable
+		}
+		writeJSON(w, httpStatus, resp)
 	})
 
 	// GET /api/v1/stats (redacts internal error strings)
@@ -572,12 +558,8 @@ func NewHandler(deps Deps) http.Handler {
 
 	var root http.Handler = mux
 	if deps.MCPHandler != nil {
-		mcpPipeline := auth.CORSMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if !enforceLimit(w, r, mcpLimiter) {
-				return
-			}
-			deps.MCPHandler.ServeHTTP(w, r)
-		}))
+		// No per-IP rate limiter on /mcp; MCP handler enforces its global cost-based limiter.
+		mcpPipeline := auth.CORSMiddleware(deps.MCPHandler)
 		inner := root
 		root = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/mcp" || r.URL.Path == "/mcp/" {
@@ -601,202 +583,6 @@ func securityHeadersMiddleware(next http.Handler) http.Handler {
 		h.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
 		next.ServeHTTP(w, r)
 	})
-}
-
-func parsePathAppID(raw string) (int64, error) {
-	v, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
-	if err != nil || v < 1 || v > models.MaxPGInt32 {
-		return 0, errors.New("appid must be an integer between 1 and 2147483647")
-	}
-	return v, nil
-}
-
-func parseChannelsParam(raw []string) []string {
-	if len(raw) == 0 {
-		return []string{"text", "visual", "audio"}
-	}
-	out := make([]string, 0, 3)
-	seen := map[string]bool{}
-	for _, entry := range raw {
-		for _, part := range strings.Split(entry, ",") {
-			c := strings.ToLower(strings.TrimSpace(part))
-			if (c == "text" || c == "visual" || c == "audio") && !seen[c] {
-				seen[c] = true
-				out = append(out, c)
-			}
-		}
-	}
-	return out
-}
-
-func parseBoolParam(raw string) (bool, error) {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "1", "true", "yes", "on":
-		return true, nil
-	case "0", "false", "no", "off":
-		return false, nil
-	default:
-		return false, errors.New("invalid boolean")
-	}
-}
-
-func parseSearchQueryParams(q map[string][]string) (*models.SearchFilters, int, int, error) {
-	get := func(k string) string {
-		if vals := q[k]; len(vals) > 0 {
-			return strings.TrimSpace(vals[0])
-		}
-		return ""
-	}
-	parseOptBool := func(k string) (*bool, error) {
-		raw := get(k)
-		if raw == "" {
-			return nil, nil
-		}
-		b, err := parseBoolParam(raw)
-		if err != nil {
-			return nil, errors.New(k + " must be a boolean")
-		}
-		return &b, nil
-	}
-	parseOptInt := func(k string) (*int, error) {
-		raw := get(k)
-		if raw == "" {
-			return nil, nil
-		}
-		v, err := strconv.Atoi(raw)
-		if err != nil {
-			return nil, errors.New(k + " must be an integer")
-		}
-		return &v, nil
-	}
-	parseOptFloat := func(k string) (*float64, error) {
-		raw := get(k)
-		if raw == "" {
-			return nil, nil
-		}
-		v, err := strconv.ParseFloat(raw, 64)
-		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
-			return nil, errors.New(k + " must be a finite number")
-		}
-		return &v, nil
-	}
-	parseOptDate := func(k string) (*models.DateOnly, error) {
-		raw := get(k)
-		if raw == "" {
-			return nil, nil
-		}
-		d, err := models.ParseDateOnly(raw)
-		if err != nil {
-			return nil, errors.New(k + " " + err.Error())
-		}
-		return &d, nil
-	}
-
-	var err error
-	f := &models.SearchFilters{Tags: q["tags"]}
-	if f.HasKoreanSubtitles, err = parseOptBool("has_korean_subtitles"); err != nil {
-		return nil, 0, 0, err
-	}
-	if f.HasKoreanAudio, err = parseOptBool("has_korean_audio"); err != nil {
-		return nil, 0, 0, err
-	}
-	if f.MinPlaytimeHours, err = parseOptFloat("min_playtime_hours"); err != nil {
-		return nil, 0, 0, err
-	}
-	if f.MaxPlaytimeHours, err = parseOptFloat("max_playtime_hours"); err != nil {
-		return nil, 0, 0, err
-	}
-	if f.MinReviews, err = parseOptInt("min_reviews"); err != nil {
-		return nil, 0, 0, err
-	}
-	if f.MaxReviews, err = parseOptInt("max_reviews"); err != nil {
-		return nil, 0, 0, err
-	}
-	if f.MinPositivePct, err = parseOptInt("min_positive_pct"); err != nil {
-		return nil, 0, 0, err
-	}
-	if f.MaxPriceCents, err = parseOptInt("max_price_cents"); err != nil {
-		return nil, 0, 0, err
-	}
-	if f.IsFree, err = parseOptBool("is_free"); err != nil {
-		return nil, 0, 0, err
-	}
-	if f.DeckVerified, err = parseOptBool("deck_verified"); err != nil {
-		return nil, 0, 0, err
-	}
-	if f.HasDemo, err = parseOptBool("has_demo"); err != nil {
-		return nil, 0, 0, err
-	}
-	if f.HasOST, err = parseOptBool("has_ost"); err != nil {
-		return nil, 0, 0, err
-	}
-	if f.ReleaseAfter, err = parseOptDate("release_after"); err != nil {
-		return nil, 0, 0, err
-	}
-	if f.ReleaseBefore, err = parseOptDate("release_before"); err != nil {
-		return nil, 0, 0, err
-	}
-	if b, err := parseOptBool("exclude_early_access"); err != nil {
-		return nil, 0, 0, err
-	} else if b != nil {
-		f.ExcludeEarlyAccess = *b
-	}
-	if b, err := parseOptBool("exclude_coming_soon"); err != nil {
-		return nil, 0, 0, err
-	} else if b != nil {
-		f.ExcludeComingSoon = *b
-	}
-
-	if err := f.NormalizeAndValidate(); err != nil {
-		return nil, 0, 0, err
-	}
-
-	limit := 20
-	if raw := get("limit"); raw != "" {
-		v, err := strconv.Atoi(raw)
-		if err != nil || v < 1 || v > search.MaxSearchLimit {
-			return nil, 0, 0, errors.New("limit out of range")
-		}
-		limit = v
-	}
-	offset := 0
-	if raw := get("offset"); raw != "" {
-		v, err := strconv.Atoi(raw)
-		if err != nil || v < 0 || v > search.MaxSearchOffset {
-			return nil, 0, 0, errors.New("offset out of range")
-		}
-		offset = v
-	}
-	return f, limit, offset, nil
-}
-
-func readBoundedBody(r *http.Request, maxBytes int64) ([]byte, int, string) {
-	if clVals := r.Header.Values("Content-Length"); len(clVals) > 1 {
-		return nil, http.StatusBadRequest, "Invalid Content-Length header."
-	} else if len(clVals) == 1 {
-		n, err := strconv.ParseInt(strings.TrimSpace(clVals[0]), 10, 64)
-		if err != nil || n < 0 {
-			return nil, http.StatusBadRequest, "Invalid Content-Length header."
-		}
-		if n > maxBytes {
-			return nil, http.StatusRequestEntityTooLarge, "Request body too large."
-		}
-	}
-	raw, err := io.ReadAll(io.LimitReader(r.Body, maxBytes+1))
-	if err != nil {
-		return nil, http.StatusBadRequest, "Failed to read request body."
-	}
-	if int64(len(raw)) > maxBytes {
-		return nil, http.StatusRequestEntityTooLarge, "Request body too large."
-	}
-	return raw, 0, ""
-}
-
-func derefString(p *string) string {
-	if p == nil {
-		return ""
-	}
-	return *p
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {

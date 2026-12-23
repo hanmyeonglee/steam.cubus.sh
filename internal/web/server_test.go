@@ -51,15 +51,29 @@ func (f fakeEngine) GetCatalogStats(_ context.Context, cs models.CrawlerStatus, 
 }
 
 func TestPublicEndpointsCSPAndRedaction(t *testing.T) {
+	mcpPub, err := mcp.NewHandler(mcp.Deps{
+		SearchEngine:   fakeEngine{},
+		AllowAnonymous: true,
+		GlobalLimiter:  mcp.NewGlobalCostLimiter(120, 240, nil),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	h := NewHandler(Deps{
 		DB:                fakePinger{ok: true},
+		GPUPinger:         fakePinger{ok: true},
+		GPUConfigured:     true,
 		SearchEngine:      fakeEngine{},
+		MCPHandler:        mcpPub,
+		MCPHealthStatus:   mcpPub.HealthStatus,
+		PublicBaseURL:     "https://steam.cubus.sh",
 		TrustProxyHeaders: true,
 		GetCrawlerStatus:  func() models.CrawlerStatus { return models.CrawlerStatus{Phase: "idle", LastError: "secret internal err"} },
 		GetEmbedderStatus: func() models.EmbedderStatus { return models.EmbedderStatus{LastError: "secret embed err"} },
 	})
 
-	// Embedded index.html and static assets carry strict CSP.
+	// Embedded index.html (intro & health portal) and static assets carry strict CSP.
 	for _, path := range []string{"/", "/static/app.js", "/static/styles.css"} {
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
@@ -72,6 +86,9 @@ func TestPublicEndpointsCSPAndRedaction(t *testing.T) {
 		if rec.Header().Get("X-Frame-Options") != "DENY" {
 			t.Fatalf("missing X-Frame-Options on %s", path)
 		}
+		if path == "/" && strings.Contains(rec.Body.String(), `id="search-form"`) {
+			t.Fatalf("main page should no longer contain web search form")
+		}
 	}
 
 	// /healthz returns 200 ok.
@@ -81,6 +98,49 @@ func TestPublicEndpointsCSPAndRedaction(t *testing.T) {
 	h.ServeHTTP(recH, reqH)
 	if recH.Code != http.StatusOK {
 		t.Fatalf("expected 200 /healthz, got %d", recH.Code)
+	}
+
+	// /api/v1/health exposes live component health, auth_mode, global rate budget, and catalog coverage without internal errors.
+	recPubH := httptest.NewRecorder()
+	h.ServeHTTP(recPubH, httptest.NewRequest(http.MethodGet, "/api/v1/health", nil))
+	if recPubH.Code != http.StatusOK {
+		t.Fatalf("expected 200 /api/v1/health, got %d: %s", recPubH.Code, recPubH.Body.String())
+	}
+	if strings.Contains(recPubH.Body.String(), "secret") {
+		t.Fatalf("internal error leaked on /api/v1/health: %s", recPubH.Body.String())
+	}
+	var pubHealth PublicHealthResponse
+	if err := json.Unmarshal(recPubH.Body.Bytes(), &pubHealth); err != nil {
+		t.Fatal(err)
+	}
+	if pubHealth.Status != "ok" || pubHealth.AuthMode != "public" ||
+		pubHealth.Components.Database != "ok" || pubHealth.Components.GPU != "ok" ||
+		pubHealth.RateLimit == nil || pubHealth.RateLimit.Scope != "global_cost" ||
+		pubHealth.Catalog == nil || pubHealth.Catalog.TotalTitles != 12 {
+		t.Fatalf("unexpected /api/v1/health payload: %+v", pubHealth)
+	}
+
+	// /api/v1/health reports degraded when GPU worker is down, and 503 when DB is down.
+	hDegraded := NewHandler(Deps{
+		DB:            fakePinger{ok: true},
+		GPUPinger:     fakePinger{ok: false},
+		GPUConfigured: true,
+		SearchEngine:  fakeEngine{},
+	})
+	recDeg := httptest.NewRecorder()
+	hDegraded.ServeHTTP(recDeg, httptest.NewRequest(http.MethodGet, "/api/v1/health", nil))
+	if recDeg.Code != http.StatusOK || !strings.Contains(recDeg.Body.String(), `"status":"degraded"`) {
+		t.Fatalf("expected 200 degraded when GPU down, got %d %s", recDeg.Code, recDeg.Body.String())
+	}
+
+	hDown := NewHandler(Deps{
+		DB:           fakePinger{ok: false},
+		SearchEngine: fakeEngine{},
+	})
+	recDown := httptest.NewRecorder()
+	hDown.ServeHTTP(recDown, httptest.NewRequest(http.MethodGet, "/api/v1/health", nil))
+	if recDown.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when DB down, got %d", recDown.Code)
 	}
 
 	// /api/v1/stats redacts crawler/embedder last_error.
@@ -93,33 +153,21 @@ func TestPublicEndpointsCSPAndRedaction(t *testing.T) {
 		t.Fatalf("internal error leaked on public /api/v1/stats: %s", recS.Body.String())
 	}
 
-	// POST /api/v1/search rejects unknown fields and accepts valid JSON.
-	recBad := httptest.NewRecorder()
-	h.ServeHTTP(recBad, httptest.NewRequest(http.MethodPost, "/api/v1/search", strings.NewReader(`{"unknown":1}`)))
-	if recBad.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 for unknown field, got %d", recBad.Code)
-	}
-
-	recGood := httptest.NewRecorder()
-	h.ServeHTTP(recGood, httptest.NewRequest(http.MethodPost, "/api/v1/search", strings.NewReader(`{"text_query":"hollow","limit":10}`)))
-	if recGood.Code != http.StatusOK {
-		t.Fatalf("expected 200 search, got %d (%s)", recGood.Code, recGood.Body.String())
-	}
-	var sr models.SearchResult
-	if err := json.Unmarshal(recGood.Body.Bytes(), &sr); err != nil || sr.Limit != 10 {
-		t.Fatalf("unexpected search response: %v %+v", err, sr)
-	}
-
-	// GET /api/v1/titles/404 -> 404; /api/v1/titles/10/similar -> 200.
-	rec404 := httptest.NewRecorder()
-	h.ServeHTTP(rec404, httptest.NewRequest(http.MethodGet, "/api/v1/titles/404", nil))
-	if rec404.Code != http.StatusNotFound {
-		t.Fatalf("expected 404, got %d", rec404.Code)
-	}
-	recSim := httptest.NewRecorder()
-	h.ServeHTTP(recSim, httptest.NewRequest(http.MethodGet, "/api/v1/titles/10/similar?limit=5", nil))
-	if recSim.Code != http.StatusOK {
-		t.Fatalf("expected 200 similar, got %d", recSim.Code)
+	// Public web search APIs are removed (all search goes through /mcp).
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodPost, "/api/v1/search"},
+		{http.MethodGet, "/api/v1/search?q=hollow"},
+		{http.MethodGet, "/api/v1/titles/10"},
+		{http.MethodGet, "/api/v1/titles/10/similar"},
+	} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("expected 404 for removed %s %s, got %d", tc.method, tc.path, rec.Code)
+		}
 	}
 }
 
@@ -496,22 +544,30 @@ func TestEndToEndAuthOAuth21MCPAndRevocation(t *testing.T) {
 		t.Fatal("expected session destroyed in DB after logout")
 	}
 
-	// 9. /mcp rate-limit 429 includes CORS headers for browser MCP clients.
+	// 9. /mcp global rate-limit 429 applies across different IPs and includes CORS headers.
+	now := time.Now()
+	mcpLimited, err := mcp.NewHandler(mcp.Deps{
+		SearchEngine:   fakeEngine{},
+		AllowAnonymous: true,
+		GlobalLimiter:  mcp.NewGlobalCostLimiter(1.0, 1, func() time.Time { return now }),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	hLimited := NewHandler(Deps{
 		DB:                fakePinger{ok: true},
 		SearchEngine:      fakeEngine{},
-		MCPHandler:        mcpHandler,
-		MCPLimiter:        NewBoundedIPRateLimiter(1, time.Minute, 10, nil),
+		MCPHandler:        mcpLimited,
 		TrustProxyHeaders: true,
 	})
-	reqLim1 := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{}`))
+	reqLim1 := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
 	reqLim1.RemoteAddr = "198.51.100.20:1111"
 	hLimited.ServeHTTP(httptest.NewRecorder(), reqLim1)
-	reqLim2 := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{}`))
-	reqLim2.RemoteAddr = "198.51.100.20:1112"
+	reqLim2 := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"ping"}`))
+	reqLim2.RemoteAddr = "203.0.113.99:2222"
 	recLim2 := httptest.NewRecorder()
 	hLimited.ServeHTTP(recLim2, reqLim2)
-	if recLim2.Code != http.StatusTooManyRequests || recLim2.Header().Get("Access-Control-Allow-Origin") != "*" {
-		t.Fatalf("expected 429 with CORS header on /mcp, got %d ACAO=%q", recLim2.Code, recLim2.Header().Get("Access-Control-Allow-Origin"))
+	if recLim2.Code != http.StatusTooManyRequests || recLim2.Header().Get("Access-Control-Allow-Origin") != "*" || recLim2.Header().Get("Retry-After") == "" {
+		t.Fatalf("expected global 429 with CORS+Retry-After on /mcp across IPs, got %d ACAO=%q Retry-After=%q", recLim2.Code, recLim2.Header().Get("Access-Control-Allow-Origin"), recLim2.Header().Get("Retry-After"))
 	}
 }

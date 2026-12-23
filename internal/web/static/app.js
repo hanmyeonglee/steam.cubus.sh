@@ -1,616 +1,264 @@
-/**
- * Strict-CSP vanilla ES module UI for steam.cubus.sh.
- * Minimal query deck, clean game cards (image, title, price, actions),
- * and focused detail dossier (without reviews/achievements).
- */
+const POLL_INTERVAL_MS = 15_000;
 
-const PAGE_SIZE = 20;
+const el = {
+  statusBadge: document.getElementById("status-badge"),
+  refreshBtn: document.getElementById("refresh-btn"),
+  errorBanner: document.getElementById("error-banner"),
+  authModeBadge: document.getElementById("auth-mode-badge"),
+  mcpUrl: document.getElementById("mcp-url"),
+  copyUrlBtn: document.getElementById("copy-url-btn"),
+  copyJsonBtn: document.getElementById("copy-json-btn"),
+  mcpJsonSnippet: document.getElementById("mcp-json-snippet"),
+  lastChecked: document.getElementById("last-checked"),
 
-const ALLOWED_IMAGE_HOSTS = new Set([
-  "shared.fastly.steamstatic.com",
-  "shared.akamai.steamstatic.com",
-  "clan.fastly.steamstatic.com",
-  "cdn.akamai.steamstatic.com",
-  "cdn.cloudflare.steamstatic.com",
-  "steamcdn-a.akamaihd.net",
-  "steamstore-a.akamaihd.net",
-  "steamuserimages-a.akamaihd.net",
-  "media.st.dl.eccdnx.com",
-]);
+  dbPill: document.getElementById("db-pill"),
+  dbValue: document.getElementById("db-value"),
+  gpuPill: document.getElementById("gpu-pill"),
+  gpuValue: document.getElementById("gpu-value"),
+  rlPill: document.getElementById("rl-pill"),
+  rlValue: document.getElementById("rl-value"),
+  rlBar: document.getElementById("rl-bar"),
+  rlSub: document.getElementById("rl-sub"),
+  workerPill: document.getElementById("worker-pill"),
+  uptimeValue: document.getElementById("uptime-value"),
+  workerSub: document.getElementById("worker-sub"),
 
-const state = {
-  offset: 0,
-  total: 0,
-  similarMode: false,
-  similarSeedAppid: null,
-  similarSeedName: "",
-  activeAbort: null,
-  searchSeq: 0,
-  modalAbort: null,
-  modalSeq: 0,
+  catalogSummaryMeta: document.getElementById("catalog-summary-meta"),
+  covTextLabel: document.getElementById("cov-text-label"),
+  covTextBar: document.getElementById("cov-text-bar"),
+  covVisualLabel: document.getElementById("cov-visual-label"),
+  covVisualBar: document.getElementById("cov-visual-bar"),
+  covAudioLabel: document.getElementById("cov-audio-label"),
+  covAudioBar: document.getElementById("cov-audio-bar"),
+
+  ratePolicyMeta: document.getElementById("rate-policy-meta"),
+  footerMeta: document.getElementById("footer-meta"),
 };
 
-function el(tag, className = "", text = "") {
-  const node = document.createElement(tag);
-  if (className) {
-    node.className = className;
-  }
-  if (text !== "" && text !== null && text !== undefined) {
-    node.textContent = String(text);
-  }
-  return node;
+let currentEndpoint = `${window.location.origin}/mcp`;
+
+function fmtInt(n) {
+  if (typeof n !== "number" || !Number.isFinite(n)) return "--";
+  return n.toLocaleString("en-US");
 }
 
-function clearNode(node) {
-  while (node.firstChild) {
-    node.removeChild(node.firstChild);
-  }
+function fmtUptime(sec) {
+  if (typeof sec !== "number" || !Number.isFinite(sec) || sec < 0) return "--";
+  const d = Math.floor(sec / 86400);
+  const h = Math.floor((sec % 86400) / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = Math.floor(sec % 60);
+  if (d > 0) return `${d}d ${h}h ${m}m`;
+  if (h > 0) return `${h}h ${m}m ${s}s`;
+  if (m > 0) return `${m}m ${s}s`;
+  return `${s}s`;
 }
 
-function sanitizeImageUrl(rawUrl) {
-  if (typeof rawUrl !== "string") {
-    return null;
-  }
-  const trimmed = rawUrl.trim();
-  if (!trimmed) {
-    return null;
-  }
+function setPill(node, text, tone) {
+  if (!node) return;
+  node.textContent = text;
+  node.className = `mini-pill mono pill-${tone}`;
+}
+
+function renderSnippet(url) {
+  const snippet = JSON.stringify(
+    {
+      mcpServers: {
+        "steam-cubus": {
+          url,
+        },
+      },
+    },
+    null,
+    2
+  );
+  if (el.mcpUrl) el.mcpUrl.textContent = url;
+  if (el.mcpJsonSnippet) el.mcpJsonSnippet.textContent = snippet;
+  return snippet;
+}
+
+async function copyText(text, btn, idleLabel) {
   try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol !== "https:") {
-      return null;
-    }
-    if (parsed.username || parsed.password || parsed.port) {
-      return null;
-    }
-    const host = parsed.hostname.toLowerCase();
-    if (ALLOWED_IMAGE_HOSTS.has(host)) {
-      return parsed.href;
-    }
+    await navigator.clipboard.writeText(text);
+    btn.textContent = "COPIED";
+    window.setTimeout(() => {
+      btn.textContent = idleLabel;
+    }, 1500);
   } catch {
-    return null;
+    btn.textContent = "FAILED";
+    window.setTimeout(() => {
+      btn.textContent = idleLabel;
+    }, 1500);
   }
-  return null;
 }
 
-function formatPrice(title) {
-  if (title.is_free) {
-    return { text: "FREE", free: true };
-  }
-  if (title.price_cents === null || title.price_cents === undefined) {
-    return { text: "TBA", free: false };
-  }
-  const currency = (title.currency || "USD").toUpperCase();
-  if (currency === "KRW") {
-    return { text: `₩${Math.round(title.price_cents / 100).toLocaleString("ko-KR")}`, free: false };
-  }
-  const amount = (title.price_cents / 100).toFixed(2);
-  return { text: currency === "USD" ? `$${amount}` : `${amount} ${currency}`, free: false };
+function setCoverage(barEl, labelEl, done, total, suffix = "") {
+  if (!barEl || !labelEl) return;
+  const pct = total > 0 ? Math.min(100, (done / total) * 100) : 0;
+  barEl.style.width = `${pct.toFixed(1)}%`;
+  labelEl.textContent = `${fmtInt(done)} / ${fmtInt(total)} (${pct.toFixed(1)}%)${suffix}`;
 }
 
-function formatPlaytime(minutes) {
-  if (minutes === null || minutes === undefined || minutes <= 0) {
-    return null;
-  }
-  const hours = minutes / 60;
-  return hours >= 10 ? `${Math.round(hours)}h` : `${hours.toFixed(1)}h`;
-}
-
-function formatNumber(num) {
-  return Number(num || 0).toLocaleString("ko-KR");
-}
-
-function setError(message) {
-  const banner = document.getElementById("error-banner");
-  if (!message) {
-    banner.textContent = "";
-    banner.classList.add("is-hidden");
+function showError(msg) {
+  if (!el.errorBanner) return;
+  if (!msg) {
+    el.errorBanner.textContent = "";
+    el.errorBanner.classList.add("is-hidden");
     return;
   }
-  banner.textContent = message;
-  banner.classList.remove("is-hidden");
+  el.errorBanner.textContent = msg;
+  el.errorBanner.classList.remove("is-hidden");
 }
 
-function formatErrorDetail(detail, status) {
-  if (typeof detail === "string" && detail.trim()) {
-    return detail;
+function renderHealth(data) {
+  showError("");
+
+  if (data.mcp_endpoint) {
+    currentEndpoint = data.mcp_endpoint;
+    renderSnippet(currentEndpoint);
   }
-  if (Array.isArray(detail) && detail.length > 0) {
-    return detail
-      .map((item) => {
-        if (item && typeof item === "object") {
-          const loc = Array.isArray(item.loc) ? item.loc.filter((p) => p !== "body").join(".") : "";
-          const msg = item.msg || "잘못된 입력값";
-          return loc ? `${loc}: ${msg}` : msg;
-        }
-        return String(item);
-      })
-      .join(" / ");
-  }
-  return `요청 실패 (HTTP ${status})`;
-}
 
-async function fetchJson(url, options = {}) {
-  const resp = await fetch(url, options);
-  const contentType = resp.headers.get("content-type") || "";
-  const isJson = contentType.includes("application/json");
-  const payload = isJson ? await resp.json() : null;
-  if (!resp.ok) {
-    const detail = payload && (payload.detail || payload.error);
-    throw new Error(formatErrorDetail(detail, resp.status));
-  }
-  return payload;
-}
-
-function collectSearchPayload(offset) {
-  const textQuery = document.getElementById("text-query").value.trim() || null;
-  const visualQuery = document.getElementById("visual-query").value.trim() || null;
-  const audioQuery = document.getElementById("audio-query").value.trim() || null;
-
-  return {
-    text_query: textQuery,
-    visual_query: visualQuery,
-    audio_query: audioQuery,
-    limit: PAGE_SIZE,
-    offset,
-  };
-}
-
-async function loadCatalogStats() {
-  const badge = document.getElementById("status-badge");
-  const footer = document.getElementById("footer-stats-summary");
-  try {
-    const stats = await fetchJson("/api/v1/stats");
-    const total = stats.total_titles || 0;
-    const embedded = stats.text_embedded || 0;
-    const embedChannel = stats.embedder && stats.embedder.active_channel;
-
-    badge.classList.remove("status-ok", "status-busy", "status-idle");
-    if (embedChannel) {
-      badge.textContent = `INDEXING:${embedChannel.toUpperCase()} // ${formatNumber(embedded)}`;
-      badge.classList.add("status-busy");
+  // Overall status pill
+  const status = String(data.status || "unknown").toLowerCase();
+  if (el.statusBadge) {
+    if (status === "ok") {
+      el.statusBadge.textContent = "HEALTH // ONLINE";
+      el.statusBadge.className = "status-pill status-ok mono";
+    } else if (status === "degraded") {
+      el.statusBadge.textContent = "HEALTH // DEGRADED";
+      el.statusBadge.className = "status-pill status-warn mono";
     } else {
-      badge.textContent = `ONLINE // ${formatNumber(total)} TITLES`;
-      badge.classList.add("status-ok");
+      el.statusBadge.textContent = "HEALTH // UNHEALTHY";
+      el.statusBadge.className = "status-pill status-err mono";
     }
+  }
 
-    if (footer) {
-      footer.textContent = `TITLES ${formatNumber(total)} · VEC ${formatNumber(embedded)}`;
+  // Auth mode pill
+  if (el.authModeBadge) {
+    if (data.auth_mode === "public") {
+      el.authModeBadge.textContent = "PUBLIC // NO LOGIN";
+      el.authModeBadge.className = "mode-badge mode-public mono";
+    } else {
+      el.authModeBadge.textContent = "AUTH // OAUTH 2.1 / BEARER";
+      el.authModeBadge.className = "mode-badge mode-auth mono";
     }
-  } catch {
-    badge.textContent = "OFFLINE";
   }
-}
 
-function buildSafeImage(url, alt, className) {
-  const safe = sanitizeImageUrl(url);
-  if (!safe) {
-    return el("div", "card-thumb-fallback", "NO SIGNAL");
+  // Last checked timestamp
+  if (el.lastChecked && data.checked_at) {
+    const dt = new Date(data.checked_at);
+    const ts = Number.isNaN(dt.getTime()) ? data.checked_at : dt.toLocaleTimeString("ko-KR", { hour12: false });
+    el.lastChecked.textContent = `UPDATED // ${ts}`;
   }
-  const img = el("img", className);
-  img.src = safe;
-  img.alt = alt;
-  img.loading = "lazy";
-  img.decoding = "async";
-  img.referrerPolicy = "no-referrer";
-  img.addEventListener("error", () => {
-    const fallback = el("div", "card-thumb-fallback", "NO SIGNAL");
-    if (img.parentNode) {
-      img.parentNode.replaceChild(fallback, img);
-    }
-  });
-  return img;
-}
 
-function buildGameCard(hit) {
-  const t = hit.title;
-  const card = el("article", "game-card");
-
-  const media = el("div", "card-media");
-  media.appendChild(buildSafeImage(t.header_image_url, t.name, "card-thumb"));
-  card.appendChild(media);
-
-  const body = el("div", "card-body");
-
-  const titleRow = el("div", "card-title-row");
-  const displayName = t.name_ko && t.name_ko !== t.name ? t.name_ko : t.name;
-  titleRow.appendChild(el("h3", "card-title", displayName));
-
-  const priceInfo = formatPrice(t);
-  titleRow.appendChild(el("span", `price-tag${priceInfo.free ? " is-free" : ""}`, priceInfo.text));
-  body.appendChild(titleRow);
-
-  const actions = el("div", "card-actions");
-  const detailBtn = el("button", "btn btn-secondary btn-sm", "상세 보기");
-  detailBtn.type = "button";
-  detailBtn.addEventListener("click", () => {
-    openTitleModal(t.appid);
-  });
-
-  const similarBtn = el("button", "btn btn-ghost btn-sm", "유사 게임 찾기");
-  similarBtn.type = "button";
-  similarBtn.addEventListener("click", () => {
-    runSimilarSearch(t.appid, displayName);
-  });
-
-  actions.appendChild(detailBtn);
-  actions.appendChild(similarBtn);
-  body.appendChild(actions);
-
-  card.appendChild(body);
-  return card;
-}
-
-function renderActiveChannels(channels) {
-  const container = document.getElementById("active-channels");
-  clearNode(container);
-  for (const ch of channels || []) {
-    container.appendChild(el("span", "badge badge-accent mono", ch.toUpperCase()));
-  }
-}
-
-function renderResults(hits, total, activeChannels, summaryLabel) {
-  const grid = document.getElementById("results-grid");
-  clearNode(grid);
-
-  document.getElementById("results-summary").textContent = summaryLabel;
-  renderActiveChannels(activeChannels);
-
-  if (!hits || hits.length === 0) {
-    grid.appendChild(
-      el("div", "empty-state", "NO MATCH // 조건에 맞는 Steam 게임이 없습니다.")
-    );
+  // Database
+  const dbState = data.components?.database || "unhealthy";
+  if (dbState === "ok") {
+    setPill(el.dbPill, "OK", "ok");
+    el.dbValue.textContent = "CONNECTED";
   } else {
-    for (const hit of hits) {
-      grid.appendChild(buildGameCard(hit));
-    }
+    setPill(el.dbPill, "DOWN", "err");
+    el.dbValue.textContent = "UNREACHABLE";
   }
 
-  const prevBtn = document.getElementById("prev-page-btn");
-  const nextBtn = document.getElementById("next-page-btn");
-  const pageInd = document.getElementById("page-indicator");
-
-  if (state.similarMode) {
-    prevBtn.disabled = true;
-    nextBtn.disabled = true;
-    pageInd.textContent = "1 / 1";
+  // GPU Worker
+  const gpuState = data.components?.gpu_worker || "disabled";
+  if (gpuState === "ok") {
+    setPill(el.gpuPill, "OK", "ok");
+    el.gpuValue.textContent = "ONLINE";
+  } else if (gpuState === "degraded") {
+    setPill(el.gpuPill, "DEGRADED", "warn");
+    el.gpuValue.textContent = "FTS FALLBACK";
   } else {
-    const totalPages = Math.max(1, Math.ceil((total || 0) / PAGE_SIZE));
-    const currentPage = Math.floor(state.offset / PAGE_SIZE) + 1;
-    prevBtn.disabled = state.offset <= 0;
-    nextBtn.disabled = state.offset + PAGE_SIZE >= (total || 0);
-    pageInd.textContent = `${currentPage} / ${totalPages}`;
+    setPill(el.gpuPill, "DISABLED", "muted");
+    el.gpuValue.textContent = "OFFLINE";
   }
-}
 
-async function runSearch({ resetOffset = false, targetOffset = null } = {}) {
-  const nextOffset = targetOffset !== null ? targetOffset : (resetOffset ? 0 : state.offset);
-  state.similarMode = false;
-  document.getElementById("similar-banner").classList.add("is-hidden");
-  setError("");
-
-  if (state.activeAbort) {
-    state.activeAbort.abort();
-  }
-  const controller = new AbortController();
-  state.activeAbort = controller;
-  const seq = ++state.searchSeq;
-
-  const payload = collectSearchPayload(nextOffset);
-  const submitBtn = document.getElementById("search-submit-btn");
-  submitBtn.disabled = true;
-  document.getElementById("results-summary").textContent = "SCANNING // 검색 중...";
-
-  try {
-    const data = await fetchJson("/api/v1/search", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-      signal: controller.signal,
-    });
-    if (state.searchSeq !== seq) {
-      return;
+  // Global Rate Budget
+  const rl = data.rate_limit;
+  if (rl) {
+    const state = String(rl.load_state || "healthy").toLowerCase();
+    const tone = state === "healthy" ? "ok" : state === "busy" ? "warn" : "err";
+    setPill(el.rlPill, state.toUpperCase(), tone);
+    el.rlValue.textContent = `${rl.available} / ${rl.capacity}`;
+    const availPct = rl.capacity > 0 ? Math.max(0, Math.min(100, (rl.available / rl.capacity) * 100)) : 0;
+    el.rlBar.style.width = `${availPct.toFixed(1)}%`;
+    el.rlSub.textContent = `REFILL ${rl.refill_per_sec}/s · OK ${fmtInt(rl.total_allowed)} · 429 ${fmtInt(rl.total_rejected)}`;
+    if (el.ratePolicyMeta) {
+      el.ratePolicyMeta.textContent = `GLOBAL ${rl.refill_per_sec}/s (BURST ${rl.capacity}) · NO PER-IP LIMIT`;
     }
-    state.offset = nextOffset;
-    state.total = data.total || 0;
-    renderResults(
-      data.hits || [],
-      state.total,
-      data.active_channels || [],
-      `RESULTS // ${formatNumber(state.total)}개 중 ${(data.hits || []).length}개`
+    if (rl.tool_costs) {
+      for (const [tool, cost] of Object.entries(rl.tool_costs)) {
+        const badge = document.getElementById(`cost-${tool}`);
+        if (badge) badge.textContent = `COST ${cost}`;
+      }
+    }
+  } else {
+    setPill(el.rlPill, "N/A", "muted");
+    el.rlValue.textContent = "--";
+    el.rlSub.textContent = "TELEMETRY UNAVAILABLE";
+  }
+
+  // Workers & Uptime
+  const crawlerPhase = data.components?.crawler?.phase || "idle";
+  const embedderPhase = data.components?.embedder?.phase || "idle";
+  const activeWorker = crawlerPhase !== "idle" || embedderPhase !== "idle";
+  setPill(el.workerPill, activeWorker ? "ACTIVE" : "IDLE", activeWorker ? "info" : "ok");
+  el.uptimeValue.textContent = fmtUptime(data.uptime_seconds);
+  el.workerSub.textContent = `CRAWL:${crawlerPhase.toUpperCase()} · EMBED:${embedderPhase.toUpperCase()}`;
+
+  // Catalog coverage
+  const cat = data.catalog;
+  if (cat) {
+    const total = cat.total_titles || 0;
+    el.catalogSummaryMeta.textContent = `${fmtInt(total)} TITLES · ${fmtInt(cat.reviews_count)} REVIEWS · ${fmtInt(cat.tags_count)} TAGS`;
+    setCoverage(el.covTextBar, el.covTextLabel, cat.text_embedded || 0, total);
+    setCoverage(
+      el.covVisualBar,
+      el.covVisualLabel,
+      cat.visual_embedded_titles || 0,
+      total,
+      ` · ${fmtInt(cat.visual_embedded_frames || 0)} frames`
     );
-  } catch (err) {
-    if (err.name === "AbortError" || state.searchSeq !== seq) {
-      return;
-    }
-    setError(err.message || "검색 요청 중 오류가 발생했습니다.");
-    document.getElementById("results-summary").textContent = "ERROR // 검색 실패";
-  } finally {
-    if (state.searchSeq === seq) {
-      submitBtn.disabled = false;
-      state.activeAbort = null;
-    }
+    setCoverage(el.covAudioBar, el.covAudioLabel, cat.audio_embedded || 0, total);
+  } else {
+    el.catalogSummaryMeta.textContent = "CATALOG UNAVAILABLE";
   }
 }
 
-async function runSimilarSearch(appid, titleName) {
-  if (state.activeAbort) {
-    state.activeAbort.abort();
-  }
-  const controller = new AbortController();
-  state.activeAbort = controller;
-  const seq = ++state.searchSeq;
-
-  state.similarMode = true;
-  state.similarSeedAppid = appid;
-  state.similarSeedName = titleName;
-  setError("");
-
-  const banner = document.getElementById("similar-banner");
-  document.getElementById("similar-seed-label").textContent = `${titleName} (#${appid})`;
-  banner.classList.remove("is-hidden");
-  document.getElementById("results-summary").textContent = "SCANNING // 유사 게임 탐색 중...";
-  const submitBtn = document.getElementById("search-submit-btn");
-  submitBtn.disabled = false;
-
+async function fetchHealth() {
+  if (el.refreshBtn) el.refreshBtn.disabled = true;
   try {
-    const data = await fetchJson(`/api/v1/titles/${encodeURIComponent(appid)}/similar?limit=24`, {
-      signal: controller.signal,
+    const res = await fetch("/api/v1/health", {
+      headers: { Accept: "application/json" },
+      cache: "no-store",
     });
-    if (state.searchSeq !== seq) {
-      return;
-    }
-    const hits = data.hits || [];
-    renderResults(
-      hits,
-      hits.length,
-      data.active_channels || [],
-      `SIMILAR // ${titleName} 기준 ${hits.length}개`
-    );
+    const data = await res.json();
+    renderHealth(data);
   } catch (err) {
-    if (err.name === "AbortError" || state.searchSeq !== seq) {
-      return;
+    if (el.statusBadge) {
+      el.statusBadge.textContent = "HEALTH // UNREACHABLE";
+      el.statusBadge.className = "status-pill status-err mono";
     }
-    setError(err.message || "유사 게임을 불러오지 못했습니다.");
-    document.getElementById("results-summary").textContent = "ERROR // 유사 게임 탐색 실패";
+    showError(`상태 조회 실패: ${err instanceof Error ? err.message : String(err)}`);
   } finally {
-    if (state.searchSeq === seq) {
-      state.activeAbort = null;
-    }
+    if (el.refreshBtn) el.refreshBtn.disabled = false;
   }
 }
 
-async function openTitleModal(appid) {
-  if (state.modalAbort) {
-    state.modalAbort.abort();
-  }
-  const controller = new AbortController();
-  state.modalAbort = controller;
-  const seq = ++state.modalSeq;
+renderSnippet(currentEndpoint);
 
-  const dialog = document.getElementById("detail-dialog");
-  const titleEl = document.getElementById("detail-title");
-  const subtitleEl = document.getElementById("detail-subtitle");
-  const bodyEl = document.getElementById("modal-body");
-
-  titleEl.textContent = `LOADING // #${appid}`;
-  subtitleEl.textContent = "";
-  clearNode(bodyEl);
-  bodyEl.appendChild(el("p", "detail-text", "상세 정보를 가져오는 중입니다..."));
-
-  if (!dialog.open) {
-    dialog.showModal();
-  }
-
-  try {
-    const details = await fetchJson(`/api/v1/titles/${encodeURIComponent(appid)}`, {
-      signal: controller.signal,
-    });
-    if (state.modalSeq !== seq) {
-      return;
-    }
-    const t = details.title;
-    const displayName = t.name_ko && t.name_ko !== t.name ? `${t.name_ko} (${t.name})` : t.name;
-    titleEl.textContent = displayName;
-    const subParts = [];
-    if (t.developers && t.developers.length) {
-      subParts.push(`DEV: ${t.developers.join(", ")}`);
-    }
-    if (t.release_date) {
-      subParts.push(`REL: ${t.release_date}`);
-    }
-    subParts.push(`APPID: ${t.appid}`);
-    subtitleEl.textContent = subParts.join(" · ");
-
-    clearNode(bodyEl);
-
-    // Hero section
-    const hero = el("div", "detail-hero");
-    const safeHeader = sanitizeImageUrl(t.header_image_url);
-    if (safeHeader) {
-      hero.appendChild(buildSafeImage(safeHeader, t.name, "detail-hero-img"));
-    }
-    const heroInfo = el("div", "detail-hero-info");
-    const metaBadges = el("div", "badge-row");
-    const price = formatPrice(t);
-    metaBadges.appendChild(el("span", `price-tag${price.free ? " is-free" : ""}`, price.text));
-    const playText = formatPlaytime(t.median_playtime_minutes);
-    if (playText) {
-      metaBadges.appendChild(el("span", "badge", `PLAYTIME ${playText}`));
-    }
-    if (t.metacritic_score) {
-      metaBadges.appendChild(el("span", "badge badge-accent", `METACRITIC ${t.metacritic_score}`));
-    }
-    if (t.deck_category && t.deck_category !== "unknown") {
-      metaBadges.appendChild(el("span", "badge", `DECK: ${t.deck_category.toUpperCase()}`));
-    }
-    heroInfo.appendChild(metaBadges);
-
-    const shortDesc = t.short_description_ko || t.short_description || "";
-    if (shortDesc) {
-      heroInfo.appendChild(el("p", "detail-text", shortDesc));
-    }
-
-    const linkRow = el("div", "card-actions");
-    const storeLink = el("a", "btn btn-secondary btn-sm", "STEAM 상점 열기");
-    storeLink.href = `https://store.steampowered.com/app/${encodeURIComponent(t.appid)}/`;
-    storeLink.target = "_blank";
-    storeLink.rel = "noopener noreferrer";
-    linkRow.appendChild(storeLink);
-
-    const findSimBtn = el("button", "btn btn-ghost btn-sm", "유사 게임 전체 보기");
-    findSimBtn.type = "button";
-    findSimBtn.addEventListener("click", () => {
-      dialog.close();
-      runSimilarSearch(t.appid, t.name_ko || t.name);
-    });
-    linkRow.appendChild(findSimBtn);
-    heroInfo.appendChild(linkRow);
-    hero.appendChild(heroInfo);
-    bodyEl.appendChild(hero);
-
-    // Tags
-    if (details.tags && details.tags.length > 0) {
-      const tagSec = el("section");
-      tagSec.appendChild(el("h3", "detail-section-title", "TAGS"));
-      const row = el("div", "badge-row");
-      for (const tag of details.tags.slice(0, 12)) {
-        const label = tag.name_ko ? `${tag.name_ko} (${tag.name_en})` : tag.name_en;
-        row.appendChild(el("span", "badge", label));
-      }
-      tagSec.appendChild(row);
-      bodyEl.appendChild(tagSec);
-    }
-
-    // Inline GIFs & Screenshots
-    const isImageAsset = (rawUrl) => {
-      try {
-        const p = new URL(rawUrl).pathname.toLowerCase();
-        return !p.endsWith(".mp4") && !p.endsWith(".webm");
-      } catch {
-        return false;
-      }
-    };
-    const visualUrls = [
-      ...(details.inline_gifs || []).filter(isImageAsset).slice(0, 4),
-      ...(details.screenshots || []).filter(isImageAsset).slice(0, 8),
-    ];
-    const safeVisuals = visualUrls.map(sanitizeImageUrl).filter(Boolean);
-    if (safeVisuals.length > 0) {
-      const mediaSec = el("section");
-      mediaSec.appendChild(el("h3", "detail-section-title", "VISUAL FEED // 클릭하여 확대"));
-      const gallery = el("div", "media-gallery");
-      for (const url of safeVisuals) {
-        const img = buildSafeImage(url, `${t.name} screenshot`, "gallery-img");
-        img.addEventListener("click", () => {
-          img.classList.toggle("is-expanded");
-        });
-        gallery.appendChild(img);
-      }
-      mediaSec.appendChild(gallery);
-      bodyEl.appendChild(mediaSec);
-    }
-
-    // Similar titles mini strip
-    const simSec = el("section");
-    simSec.appendChild(el("h3", "detail-section-title", "SIMILAR TITLES"));
-    const simGrid = el("div", "similar-mini-grid");
-    simGrid.appendChild(el("p", "detail-text", "유사 게임 불러오는 중..."));
-    simSec.appendChild(simGrid);
-    bodyEl.appendChild(simSec);
-
-    try {
-      const simData = await fetchJson(`/api/v1/titles/${encodeURIComponent(appid)}/similar?limit=6`, {
-        signal: controller.signal,
-      });
-      if (state.modalSeq !== seq) {
-        return;
-      }
-      clearNode(simGrid);
-      const simHits = simData.hits || [];
-      if (!simHits.length) {
-        simGrid.appendChild(el("p", "detail-text", "아직 연결된 유사 게임이 없습니다."));
-      } else {
-        for (const hit of simHits) {
-          const st = hit.title;
-          const btn = el("button", "similar-mini-card");
-          btn.type = "button";
-          btn.appendChild(el("strong", "", st.name_ko || st.name));
-          const pInfo = formatPrice(st);
-          btn.appendChild(el("span", "field-label", pInfo.text));
-          btn.addEventListener("click", () => openTitleModal(st.appid));
-          simGrid.appendChild(btn);
-        }
-      }
-    } catch (simErr) {
-      if (simErr.name === "AbortError" || state.modalSeq !== seq) {
-        return;
-      }
-      clearNode(simGrid);
-      simGrid.appendChild(el("p", "detail-text", "유사 게임을 불러오지 못했습니다."));
-    }
-  } catch (err) {
-    if (err.name === "AbortError" || state.modalSeq !== seq) {
-      return;
-    }
-    clearNode(bodyEl);
-    bodyEl.appendChild(el("div", "error-banner", err.message || "상세 정보를 불러오지 못했습니다."));
-  } finally {
-    if (state.modalSeq === seq) {
-      state.modalAbort = null;
-    }
-  }
-}
-
-function wireEvents() {
-  document.getElementById("search-form").addEventListener("submit", (event) => {
-    event.preventDefault();
-    runSearch({ resetOffset: true });
-  });
-
-  const toggleBtn = document.getElementById("toggle-multimodal-btn");
-  const mmPanel = document.getElementById("multimodal-panel");
-  toggleBtn.addEventListener("click", () => {
-    const nowHidden = mmPanel.classList.toggle("is-hidden");
-    toggleBtn.setAttribute("aria-expanded", nowHidden ? "false" : "true");
-  });
-
-  document.getElementById("exit-similar-btn").addEventListener("click", () => {
-    runSearch({ resetOffset: false });
-  });
-
-  document.getElementById("prev-page-btn").addEventListener("click", () => {
-    if (state.offset >= PAGE_SIZE) {
-      runSearch({ targetOffset: state.offset - PAGE_SIZE });
-    }
-  });
-
-  document.getElementById("next-page-btn").addEventListener("click", () => {
-    if (state.offset + PAGE_SIZE < state.total) {
-      runSearch({ targetOffset: state.offset + PAGE_SIZE });
-    }
-  });
-
-  const dialog = document.getElementById("detail-dialog");
-  document.getElementById("close-modal-btn").addEventListener("click", () => {
-    dialog.close();
-  });
-  dialog.addEventListener("close", () => {
-    if (state.modalAbort) {
-      state.modalAbort.abort();
-      state.modalAbort = null;
-    }
-    state.modalSeq += 1;
-  });
-  dialog.addEventListener("click", (event) => {
-    if (event.target === dialog) {
-      dialog.close();
-    }
-  });
-}
-
-document.addEventListener("DOMContentLoaded", () => {
-  wireEvents();
-  loadCatalogStats();
-  runSearch({ resetOffset: true });
+el.copyUrlBtn?.addEventListener("click", () => {
+  copyText(currentEndpoint, el.copyUrlBtn, "COPY URL");
 });
+
+el.copyJsonBtn?.addEventListener("click", () => {
+  copyText(el.mcpJsonSnippet?.textContent || "", el.copyJsonBtn, "COPY JSON");
+});
+
+el.refreshBtn?.addEventListener("click", () => {
+  fetchHealth();
+});
+
+fetchHealth();
+window.setInterval(fetchHealth, POLL_INTERVAL_MS);

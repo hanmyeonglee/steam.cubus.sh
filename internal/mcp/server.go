@@ -63,14 +63,17 @@ type Deps struct {
 	BearerToken         string
 	OAuthVerifier       func(ctx context.Context, rawToken string) (bool, error)
 	ResourceMetadataURL string
+	AllowAnonymous      bool
+	GlobalLimiter       *GlobalCostLimiter
 	GetCrawlerStatus    func() models.CrawlerStatus
 	GetEmbedderStatus   func() models.EmbedderStatus
 }
 
-// Handler serves JSON-RPC 2.0 Streamable HTTP MCP (2025-03-26) with fail-closed Bearer auth.
+// Handler serves JSON-RPC 2.0 Streamable HTTP MCP (2025-03-26) with global cost-based rate limiting.
 type Handler struct {
-	deps  Deps
-	token []byte
+	deps    Deps
+	token   []byte
+	limiter *GlobalCostLimiter
 }
 
 func NewHandler(deps Deps) (*Handler, error) {
@@ -78,10 +81,37 @@ func NewHandler(deps Deps) (*Handler, error) {
 	if err != nil {
 		return nil, err
 	}
+	limiter := deps.GlobalLimiter
+	if limiter == nil {
+		limiter = NewGlobalCostLimiter(DefaultGlobalRatePerSec, DefaultGlobalBurst, nil)
+	}
 	return &Handler{
-		deps:  deps,
-		token: []byte(validated),
+		deps:    deps,
+		token:   []byte(validated),
+		limiter: limiter,
 	}, nil
+}
+
+// HealthStatus returns non-sensitive MCP auth mode and global rate-limit telemetry.
+func (h *Handler) HealthStatus() HealthSnapshot {
+	return HealthSnapshot{
+		AllowAnonymous: h.deps.AllowAnonymous,
+		RateLimit:      h.limiter.Snapshot(),
+	}
+}
+
+func (h *Handler) enforceGlobalLimit(w http.ResponseWriter, method string, cost int) bool {
+	if h.limiter == nil {
+		return true
+	}
+	allowed, retryAfter := h.limiter.Allow(cost)
+	if !allowed {
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSONError(w, method, http.StatusTooManyRequests, "global rate limit exceeded; retry later")
+		return false
+	}
+	return true
 }
 
 type rpcRequest struct {
@@ -119,43 +149,54 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 
-	// Fail closed if neither OAuth 2.1 nor static MCP_BEARER_TOKEN is configured.
-	if len(h.token) == 0 && h.deps.OAuthVerifier == nil {
-		writeJSONError(w, r.Method, http.StatusServiceUnavailable, "MCP endpoint is disabled (neither OAuth nor MCP_BEARER_TOKEN configured)")
-		return
-	}
-
-	rawToken, hasBearer := extractBearerToken(r)
-	authorized := false
-	if hasBearer {
-		if len(h.token) > 0 && constantTimeTokenEqual(rawToken, h.token) {
-			authorized = true
-		} else if h.deps.OAuthVerifier != nil {
-			ok, err := h.deps.OAuthVerifier(r.Context(), rawToken)
-			if err != nil {
-				slog.Error("MCP OAuth token verification failed", "err", err)
-				writeJSONError(w, r.Method, http.StatusInternalServerError, "authentication service error")
-				return
-			}
-			authorized = ok
+	if !h.deps.AllowAnonymous {
+		// Fail closed if neither OAuth 2.1 nor static MCP_BEARER_TOKEN is configured.
+		if len(h.token) == 0 && h.deps.OAuthVerifier == nil {
+			writeJSONError(w, r.Method, http.StatusServiceUnavailable, "MCP endpoint is disabled (neither OAuth nor MCP_BEARER_TOKEN configured)")
+			return
 		}
-	}
-	if !authorized {
-		w.Header().Set("WWW-Authenticate", h.wwwAuthenticateHeader())
-		writeJSONError(w, r.Method, http.StatusUnauthorized, "missing or invalid bearer token")
-		return
+
+		rawToken, hasBearer := extractBearerToken(r)
+		authorized := false
+		if hasBearer {
+			if len(h.token) > 0 && constantTimeTokenEqual(rawToken, h.token) {
+				authorized = true
+			} else if h.deps.OAuthVerifier != nil {
+				ok, err := h.deps.OAuthVerifier(r.Context(), rawToken)
+				if err != nil {
+					slog.Error("MCP OAuth token verification failed", "err", err)
+					writeJSONError(w, r.Method, http.StatusInternalServerError, "authentication service error")
+					return
+				}
+				authorized = ok
+			}
+		}
+		if !authorized {
+			w.Header().Set("WWW-Authenticate", h.wwwAuthenticateHeader())
+			writeJSONError(w, r.Method, http.StatusUnauthorized, "missing or invalid bearer token")
+			return
+		}
 	}
 
 	if r.Method == http.MethodGet {
+		if !h.enforceGlobalLimit(w, r.Method, 1) {
+			return
+		}
 		w.Header().Set("Allow", "POST, DELETE")
 		writeJSONError(w, r.Method, http.StatusMethodNotAllowed, "GET SSE streams are not enabled on stateless MCP endpoint; use POST")
 		return
 	}
 	if r.Method == http.MethodDelete {
+		if !h.enforceGlobalLimit(w, r.Method, 1) {
+			return
+		}
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 	if r.Method != http.MethodPost {
+		if !h.enforceGlobalLimit(w, r.Method, 1) {
+			return
+		}
 		w.Header().Set("Allow", "POST, DELETE")
 		writeJSONError(w, r.Method, http.StatusMethodNotAllowed, "method not allowed")
 		return
@@ -163,6 +204,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	raw, err := readBounded(r, MaxMCPRequestBodyBytes)
 	if err != nil {
+		if !h.enforceGlobalLimit(w, r.Method, 1) {
+			return
+		}
 		if errors.Is(err, errTooLarge) {
 			writeJSONError(w, r.Method, http.StatusRequestEntityTooLarge, "request body too large")
 			return
@@ -173,6 +217,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
+		if !h.enforceGlobalLimit(w, r.Method, 1) {
+			return
+		}
 		writeRPC(w, http.StatusBadRequest, rpcResponse{
 			JSONRPC: "2.0",
 			ID:      json.RawMessage("null"),
@@ -185,6 +232,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if trimmed[0] == '[' {
 		var batch []rpcRequest
 		if err := json.Unmarshal(trimmed, &batch); err != nil || len(batch) == 0 {
+			if !h.enforceGlobalLimit(w, r.Method, 1) {
+				return
+			}
 			writeRPC(w, http.StatusBadRequest, rpcResponse{
 				JSONRPC: "2.0",
 				ID:      json.RawMessage("null"),
@@ -193,11 +243,21 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if len(batch) > 20 {
+			if !h.enforceGlobalLimit(w, r.Method, 1) {
+				return
+			}
 			writeRPC(w, http.StatusBadRequest, rpcResponse{
 				JSONRPC: "2.0",
 				ID:      json.RawMessage("null"),
 				Error:   &rpcError{Code: -32600, Message: "Batch size exceeds maximum of 20"},
 			})
+			return
+		}
+		totalCost := 0
+		for _, req := range batch {
+			totalCost += CostForRequest(req)
+		}
+		if !h.enforceGlobalLimit(w, r.Method, totalCost) {
 			return
 		}
 		responses := make([]rpcResponse, 0, len(batch))
@@ -218,11 +278,18 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	var req rpcRequest
 	if err := json.Unmarshal(trimmed, &req); err != nil {
+		if !h.enforceGlobalLimit(w, r.Method, 1) {
+			return
+		}
 		writeRPC(w, http.StatusBadRequest, rpcResponse{
 			JSONRPC: "2.0",
 			ID:      json.RawMessage("null"),
 			Error:   &rpcError{Code: -32700, Message: "Parse error"},
 		})
+		return
+	}
+
+	if !h.enforceGlobalLimit(w, r.Method, CostForRequest(req)) {
 		return
 	}
 

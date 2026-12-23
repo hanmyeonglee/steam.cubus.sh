@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"steam.cubus.sh/internal/models"
 	"steam.cubus.sh/internal/search"
@@ -356,5 +357,69 @@ func TestInspectTitleVisualsURLOrderAndEmpty(t *testing.T) {
 	}
 	if emptyPayload.Found || emptyPayload.ImagesReturned != 0 || emptyPayload.StoreURL != "https://store.steampowered.com/app/730/" {
 		t.Fatalf("unexpected empty payload: %+v", emptyPayload)
+	}
+}
+
+func TestMCPAnonymousModeAndGlobalCostLimiter(t *testing.T) {
+	now := time.Now()
+	lim := NewGlobalCostLimiter(2.0, 6, func() time.Time { return now })
+	h, err := NewHandler(Deps{
+		SearchEngine:   &fakeSearchEngine{},
+		AllowAnonymous: true,
+		GlobalLimiter:  lim,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	callFromIP := func(ip, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(body))
+		req.RemoteAddr = ip + ":12345"
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Anonymous call succeeds without Authorization header; search_titles costs 5 -> 1 token left.
+	r1 := callFromIP("198.51.100.1", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_titles","arguments":{"text_query":"hollow"}}}`)
+	if r1.Code != http.StatusOK {
+		t.Fatalf("expected 200 anonymous search_titles, got %d: %s", r1.Code, r1.Body.String())
+	}
+
+	// inspect_title_visuals costs 1 -> 0 tokens left (succeeds from different IP).
+	r2 := callFromIP("203.0.113.9", `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"inspect_title_visuals","arguments":{"appid":367520}}}`)
+	if r2.Code != http.StatusOK {
+		t.Fatalf("expected 200 inspect_title_visuals, got %d: %s", r2.Code, r2.Body.String())
+	}
+
+	// Next call from yet another IP hits global limit (429 + Retry-After).
+	r3 := callFromIP("192.0.2.50", `{"jsonrpc":"2.0","id":3,"method":"ping"}`)
+	if r3.Code != http.StatusTooManyRequests || r3.Header().Get("Retry-After") == "" {
+		t.Fatalf("expected 429 with Retry-After, got %d headers=%+v", r3.Code, r3.Header())
+	}
+
+	snap := h.HealthStatus()
+	if !snap.AllowAnonymous || snap.RateLimit.TotalAllowed != 2 || snap.RateLimit.TotalRejected != 1 || snap.RateLimit.LoadState != "saturated" {
+		t.Fatalf("unexpected health snapshot: %+v", snap)
+	}
+
+	// Advance clock by 2s -> refills 4 tokens (enough for find_similar_titles cost 2, not search_titles cost 5).
+	now = now.Add(2 * time.Second)
+	r4 := callFromIP("198.51.100.2", `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"search_titles","arguments":{"text_query":"hades"}}}`)
+	if r4.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 for cost-5 call with 4 tokens available, got %d", r4.Code)
+	}
+	r5 := callFromIP("198.51.100.3", `{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"find_similar_titles","arguments":{"appid_or_title":367520}}}`)
+	if r5.Code != http.StatusOK {
+		t.Fatalf("expected 200 for cost-2 call with 4 tokens available, got %d: %s", r5.Code, r5.Body.String())
+	}
+
+	// Batch request sums costs: [find_similar_titles(2), ping(1)] = cost 3 > remaining 2 -> 429.
+	rBatch := callFromIP("198.51.100.4", `[
+		{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"find_similar_titles","arguments":{"appid_or_title":367520}}},
+		{"jsonrpc":"2.0","id":7,"method":"ping"}
+	]`)
+	if rBatch.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 for batch cost 3 with 2 tokens left, got %d", rBatch.Code)
 	}
 }

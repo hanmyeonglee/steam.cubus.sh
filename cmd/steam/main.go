@@ -110,11 +110,14 @@ func main() {
 	sessionMgr := auth.NewSessionManager(database, strings.HasPrefix(strings.ToLower(cfg.PublicBaseURL), "https://"))
 	passwordHasher := auth.NewPasswordHasher(4)
 
+	mcpLimiter := mcp.NewGlobalCostLimiter(float64(cfg.MCPGlobalRatePS), cfg.MCPGlobalBurst, nil)
 	mcpHandler, err := mcp.NewHandler(mcp.Deps{
 		SearchEngine:        searchService,
 		BearerToken:         cfg.MCPBearerToken,
 		OAuthVerifier:       oauthServer.VerifyAccessToken,
 		ResourceMetadataURL: oauthServer.ResourceMetadataURL(),
+		AllowAnonymous:      cfg.MCPAllowAnonymous,
+		GlobalLimiter:       mcpLimiter,
 		GetCrawlerStatus:    crawlerWorker.Status,
 		GetEmbedderStatus:   embedderWorker.Status,
 	})
@@ -125,8 +128,11 @@ func main() {
 
 	publicHandler := web.NewHandler(web.Deps{
 		DB:                database,
+		GPUPinger:         gpuClient,
+		GPUConfigured:     gpuClient.Available(),
 		SearchEngine:      searchService,
 		MCPHandler:        mcpHandler,
+		MCPHealthStatus:   mcpHandler.HealthStatus,
 		AuthStore:         database,
 		OAuthServer:       oauthServer,
 		SessionManager:    sessionMgr,
