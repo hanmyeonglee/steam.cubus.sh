@@ -34,6 +34,7 @@ type authUI struct {
 	hasher          *auth.PasswordHasher
 	oauth           *auth.OAuthServer
 	templates       *template.Template
+	cssVersion      string
 	csrfProtect     *http.CrossOriginProtection
 	loginIPLimit    *auth.Limiter
 	loginUserLimit  *auth.Limiter
@@ -41,7 +42,7 @@ type authUI struct {
 	signupUserLimit *auth.Limiter
 }
 
-func newAuthUI(deps Deps) *authUI {
+func newAuthUI(deps Deps, cssVer string) *authUI {
 	tmpl, err := template.ParseFS(staticFS, "templates/*.html")
 	if err != nil {
 		panic("failed to parse embedded auth templates: " + err.Error())
@@ -61,6 +62,7 @@ func newAuthUI(deps Deps) *authUI {
 		hasher:          deps.PasswordHasher,
 		oauth:           deps.OAuthServer,
 		templates:       tmpl,
+		cssVersion:      cssVer,
 		csrfProtect:     csrf,
 		loginIPLimit:    auth.NewLimiter(15, 15),
 		loginUserLimit:  auth.NewLimiter(8, 8),
@@ -473,7 +475,11 @@ func (a *authUI) renderTemplate(w http.ResponseWriter, status int, name string, 
 		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 		return
 	}
+	out := buf.Bytes()
+	if a.cssVersion != "" {
+		out = bytes.ReplaceAll(out, []byte(`href="/static/styles.css"`), []byte(`href="/static/styles.css?v=`+a.cssVersion+`"`))
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(status)
-	_, _ = w.Write(buf.Bytes())
+	_, _ = w.Write(out)
 }

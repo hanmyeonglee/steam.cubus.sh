@@ -20,7 +20,7 @@ import (
 
 const (
 	ProtocolVersion              = "2025-03-26"
-	ServerName                   = "steam-cubus"
+	ServerName                   = "steamcp"
 	ServerVersion                = "0.1.0"
 	MinMCPTokenLen               = 16
 	MaxMCPRequestBodyBytes int64 = 1 * 1024 * 1024 // 1 MiB
@@ -322,7 +322,7 @@ func (h *Handler) handleOne(ctx context.Context, req rpcRequest) (rpcResponse, b
 	case "initialize":
 		serverInfo := map[string]any{
 			"name":    ServerName,
-			"title":   "Steam Cubus",
+			"title":   "STEAMCP",
 			"version": ServerVersion,
 		}
 		if base := strings.TrimRight(strings.TrimSpace(h.deps.PublicBaseURL), "/"); strings.HasPrefix(strings.ToLower(base), "https://") {

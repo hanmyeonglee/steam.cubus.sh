@@ -1,7 +1,10 @@
 const POLL_INTERVAL_MS = 15_000;
+const THEME_STORAGE_KEY = "steamcp-theme";
 
 const el = {
+  brandLogo: document.getElementById("brand-logo"),
   statusBadge: document.getElementById("status-badge"),
+  themeBtn: document.getElementById("theme-btn"),
   refreshBtn: document.getElementById("refresh-btn"),
   errorBanner: document.getElementById("error-banner"),
   authModeBadge: document.getElementById("auth-mode-badge"),
@@ -17,6 +20,7 @@ const el = {
   gpuValue: document.getElementById("gpu-value"),
   rlPill: document.getElementById("rl-pill"),
   rlValue: document.getElementById("rl-value"),
+  rlTrack: document.getElementById("rl-track"),
   rlBar: document.getElementById("rl-bar"),
   rlSub: document.getElementById("rl-sub"),
   workerPill: document.getElementById("worker-pill"),
@@ -25,10 +29,13 @@ const el = {
 
   catalogSummaryMeta: document.getElementById("catalog-summary-meta"),
   covTextLabel: document.getElementById("cov-text-label"),
+  covTextTrack: document.getElementById("cov-text-track"),
   covTextBar: document.getElementById("cov-text-bar"),
   covVisualLabel: document.getElementById("cov-visual-label"),
+  covVisualTrack: document.getElementById("cov-visual-track"),
   covVisualBar: document.getElementById("cov-visual-bar"),
   covAudioLabel: document.getElementById("cov-audio-label"),
+  covAudioTrack: document.getElementById("cov-audio-track"),
   covAudioBar: document.getElementById("cov-audio-bar"),
 
   ratePolicyMeta: document.getElementById("rate-policy-meta"),
@@ -36,6 +43,41 @@ const el = {
 };
 
 let currentEndpoint = `${window.location.origin}/mcp`;
+
+function readStoredTheme() {
+  try {
+    const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
+    if (saved === "light" || saved === "dark") return saved;
+  } catch {
+    // Ignore storage restriction errors.
+  }
+  return null;
+}
+
+function resolveInitialTheme() {
+  const saved = readStoredTheme();
+  if (saved) return saved;
+  return window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+}
+
+function applyTheme(theme, persist) {
+  const normalized = theme === "light" ? "light" : "dark";
+  document.documentElement.dataset.theme = normalized;
+  if (el.brandLogo) {
+    el.brandLogo.src = normalized === "light" ? "/static/icons/icon-light-128.png" : "/static/icons/icon-dark-128.png";
+  }
+  if (el.themeBtn) {
+    el.themeBtn.textContent = normalized === "light" ? "THEME: LIGHT" : "THEME: DARK";
+    el.themeBtn.setAttribute("aria-pressed", normalized === "light" ? "true" : "false");
+  }
+  if (persist) {
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, normalized);
+    } catch {
+      // Ignore storage restriction errors.
+    }
+  }
+}
 
 function fmtInt(n) {
   if (typeof n !== "number" || !Number.isFinite(n)) return "--";
@@ -64,7 +106,7 @@ function renderSnippet(url) {
   const snippet = JSON.stringify(
     {
       mcpServers: {
-        "steam-cubus": {
+        steamcp: {
           url,
         },
       },
@@ -92,10 +134,11 @@ async function copyText(text, btn, idleLabel) {
   }
 }
 
-function setCoverage(barEl, labelEl, done, total, suffix = "") {
+function setCoverage(trackEl, barEl, labelEl, done, total, suffix = "") {
   if (!barEl || !labelEl) return;
   const pct = total > 0 ? Math.min(100, (done / total) * 100) : 0;
   barEl.style.width = `${pct.toFixed(1)}%`;
+  if (trackEl) trackEl.setAttribute("aria-valuenow", String(Math.round(pct)));
   labelEl.textContent = `${fmtInt(done)} / ${fmtInt(total)} (${pct.toFixed(1)}%)${suffix}`;
 }
 
@@ -183,9 +226,10 @@ function renderHealth(data) {
     el.rlValue.textContent = `${rl.available} / ${rl.capacity}`;
     const availPct = rl.capacity > 0 ? Math.max(0, Math.min(100, (rl.available / rl.capacity) * 100)) : 0;
     el.rlBar.style.width = `${availPct.toFixed(1)}%`;
+    if (el.rlTrack) el.rlTrack.setAttribute("aria-valuenow", String(Math.round(availPct)));
     el.rlSub.textContent = `REFILL ${rl.refill_per_sec}/s · OK ${fmtInt(rl.total_allowed)} · 429 ${fmtInt(rl.total_rejected)}`;
     if (el.ratePolicyMeta) {
-      el.ratePolicyMeta.textContent = `GLOBAL ${rl.refill_per_sec}/s (BURST ${rl.capacity}) · NO PER-IP LIMIT`;
+      el.ratePolicyMeta.textContent = `GLOBAL ${rl.refill_per_sec}/s · BURST ${rl.capacity} · NO PER-IP LIMIT`;
     }
     if (rl.tool_costs) {
       for (const [tool, cost] of Object.entries(rl.tool_costs)) {
@@ -212,15 +256,16 @@ function renderHealth(data) {
   if (cat) {
     const total = cat.total_titles || 0;
     el.catalogSummaryMeta.textContent = `${fmtInt(total)} TITLES · ${fmtInt(cat.reviews_count)} REVIEWS · ${fmtInt(cat.tags_count)} TAGS`;
-    setCoverage(el.covTextBar, el.covTextLabel, cat.text_embedded || 0, total);
+    setCoverage(el.covTextTrack, el.covTextBar, el.covTextLabel, cat.text_embedded || 0, total);
     setCoverage(
+      el.covVisualTrack,
       el.covVisualBar,
       el.covVisualLabel,
       cat.visual_embedded_titles || 0,
       total,
       ` · ${fmtInt(cat.visual_embedded_frames || 0)} frames`
     );
-    setCoverage(el.covAudioBar, el.covAudioLabel, cat.audio_embedded || 0, total);
+    setCoverage(el.covAudioTrack, el.covAudioBar, el.covAudioLabel, cat.audio_embedded || 0, total);
   } else {
     el.catalogSummaryMeta.textContent = "CATALOG UNAVAILABLE";
   }
@@ -240,11 +285,27 @@ async function fetchHealth() {
       el.statusBadge.textContent = "HEALTH // UNREACHABLE";
       el.statusBadge.className = "status-pill status-err mono";
     }
-    showError(`상태 조회 실패: ${err instanceof Error ? err.message : String(err)}`);
+    showError(`[ERR] 상태 조회 실패: ${err instanceof Error ? err.message : String(err)}`);
   } finally {
     if (el.refreshBtn) el.refreshBtn.disabled = false;
   }
 }
+
+applyTheme(resolveInitialTheme(), false);
+
+if (window.matchMedia) {
+  const lightMedia = window.matchMedia("(prefers-color-scheme: light)");
+  lightMedia.addEventListener("change", (ev) => {
+    if (!readStoredTheme()) {
+      applyTheme(ev.matches ? "light" : "dark", false);
+    }
+  });
+}
+
+el.themeBtn?.addEventListener("click", () => {
+  const next = document.documentElement.dataset.theme === "light" ? "dark" : "light";
+  applyTheme(next, true);
+});
 
 renderSnippet(currentEndpoint);
 

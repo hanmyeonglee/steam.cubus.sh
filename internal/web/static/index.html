@@ -3,43 +3,49 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>STEAM.CUBUS.SH</title>
+  <title>STEAMCP</title>
   <link rel="icon" type="image/x-icon" href="/favicon.ico">
   <link rel="icon" type="image/png" sizes="32x32" href="/static/icons/favicon-32.png">
   <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
   <link rel="stylesheet" href="/static/styles.css">
 </head>
 <body>
-  <div class="cyber-top-rail" aria-hidden="true"></div>
+  <a class="skip-link mono" href="#main-content">SKIP TO CONTENT</a>
+  <div class="signal-rail" aria-hidden="true"></div>
 
   <header class="site-header">
     <div class="container header-inner">
       <div class="brand-block">
-        <img class="brand-logo" src="/static/icons/icon-dark-128.png" alt="" width="28" height="28">
-        <a class="brand-title glitch-text" href="/" data-text="STEAM.CUBUS.SH">STEAM.CUBUS.SH</a>
-        <span class="brand-subtitle mono">MCP</span>
+        <img id="brand-logo" class="brand-logo" src="/static/icons/icon-dark-128.png" alt="" width="28" height="28">
+        <a class="brand-title" href="/">STEAMCP</a>
+        <span class="brand-tag mono">MCP</span>
       </div>
       <div class="header-actions">
-        <span id="status-badge" class="status-pill status-loading mono">HEALTH // ...</span>
+        <span id="status-badge" class="status-pill status-loading mono" role="status" aria-live="polite">HEALTH // ...</span>
+        <button id="theme-btn" type="button" class="btn btn-ghost btn-sm mono" aria-pressed="false" aria-label="Toggle light or dark theme">THEME: DARK</button>
         <button id="refresh-btn" type="button" class="btn btn-secondary btn-sm mono">REFRESH</button>
       </div>
     </div>
   </header>
 
-  <main class="container main-layout">
+  <main id="main-content" class="container main-layout">
     <div id="error-banner" class="error-banner is-hidden" role="alert"></div>
 
-    <!-- MCP Endpoint -->
-    <section class="cyber-panel hero-panel" aria-label="MCP Endpoint">
-      <div class="scanline-beam" aria-hidden="true"></div>
+    <!-- [01] MCP Endpoint -->
+    <section class="hud-panel" aria-label="MCP Endpoint">
       <div class="panel-hud-bar">
-        <span class="hud-kicker mono">MCP // STREAMABLE HTTP</span>
+        <div class="hud-heading-group">
+          <span class="hud-tab mono">[01] MCP</span>
+          <span class="hud-sublabel mono">STREAMABLE HTTP</span>
+        </div>
         <span id="auth-mode-badge" class="mode-badge mono">MODE // ...</span>
       </div>
 
       <div class="connect-grid">
         <div class="connect-box">
-          <div class="connect-label mono">ENDPOINT</div>
+          <div class="connect-header-row">
+            <span class="connect-label mono">ENDPOINT</span>
+          </div>
           <div class="copy-row">
             <code id="mcp-url" class="code-line mono">https://steam.cubus.sh/mcp</code>
             <button id="copy-url-btn" type="button" class="btn btn-accent btn-sm mono">COPY</button>
@@ -48,7 +54,7 @@
 
         <div class="connect-box">
           <div class="connect-header-row">
-            <span class="connect-label mono">CONFIG</span>
+            <span class="connect-label mono">CONFIG // JSON</span>
             <button id="copy-json-btn" type="button" class="btn btn-secondary btn-sm mono">COPY</button>
           </div>
           <pre id="mcp-json-snippet" class="code-block mono"></pre>
@@ -56,10 +62,13 @@
       </div>
     </section>
 
-    <!-- Live System Health -->
-    <section class="cyber-panel health-panel" aria-label="System health">
+    <!-- [02] Live System Health -->
+    <section class="hud-panel" aria-label="System health">
       <div class="panel-hud-bar">
-        <span class="hud-kicker mono">HEALTH</span>
+        <div class="hud-heading-group">
+          <span class="hud-tab mono">[02] HEALTH</span>
+          <span class="hud-sublabel mono">TELEMETRY</span>
+        </div>
         <span id="last-checked" class="hud-meta mono">--</span>
       </div>
 
@@ -86,7 +95,7 @@
             <span id="rl-pill" class="mini-pill pill-muted mono">...</span>
           </div>
           <div id="rl-value" class="metric-value mono">--</div>
-          <div class="progress-track" aria-hidden="true">
+          <div id="rl-track" class="progress-track" role="progressbar" aria-label="Rate budget availability" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
             <div id="rl-bar" class="progress-fill progress-cyan"></div>
           </div>
           <div id="rl-sub" class="metric-sub mono">--</div>
@@ -103,50 +112,56 @@
       </div>
     </section>
 
-    <!-- Catalog Coverage -->
-    <section class="cyber-panel coverage-panel" aria-label="Catalog index coverage">
+    <!-- [03] Catalog Index Coverage -->
+    <section class="hud-panel" aria-label="Catalog index coverage">
       <div class="panel-hud-bar">
-        <span class="hud-kicker mono">INDEX</span>
+        <div class="hud-heading-group">
+          <span class="hud-tab mono">[03] INDEX</span>
+          <span class="hud-sublabel mono">COVERAGE</span>
+        </div>
         <span id="catalog-summary-meta" class="hud-meta mono">--</span>
       </div>
 
       <div class="coverage-bars">
         <div class="coverage-row">
           <div class="coverage-row-head">
-            <span class="mono">TEXT · BGE-M3</span>
+            <span class="coverage-channel mono">TEXT · BGE-M3</span>
             <span id="cov-text-label" class="mono">--</span>
           </div>
-          <div class="progress-track">
+          <div id="cov-text-track" class="progress-track" role="progressbar" aria-label="Text embedding coverage" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
             <div id="cov-text-bar" class="progress-fill progress-cyan"></div>
           </div>
         </div>
 
         <div class="coverage-row">
           <div class="coverage-row-head">
-            <span class="mono">VISUAL · SIGLIP 2</span>
+            <span class="coverage-channel mono">VISUAL · SIGLIP 2</span>
             <span id="cov-visual-label" class="mono">--</span>
           </div>
-          <div class="progress-track">
-            <div id="cov-visual-bar" class="progress-fill progress-magenta"></div>
+          <div id="cov-visual-track" class="progress-track" role="progressbar" aria-label="Visual embedding coverage" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+            <div id="cov-visual-bar" class="progress-fill progress-rose"></div>
           </div>
         </div>
 
         <div class="coverage-row">
           <div class="coverage-row-head">
-            <span class="mono">AUDIO · CLAP</span>
+            <span class="coverage-channel mono">AUDIO · CLAP</span>
             <span id="cov-audio-label" class="mono">--</span>
           </div>
-          <div class="progress-track">
-            <div id="cov-audio-bar" class="progress-fill progress-yellow"></div>
+          <div id="cov-audio-track" class="progress-track" role="progressbar" aria-label="Audio embedding coverage" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+            <div id="cov-audio-bar" class="progress-fill progress-amber"></div>
           </div>
         </div>
       </div>
     </section>
 
-    <!-- MCP Tools & Cost Weights -->
-    <section class="cyber-panel tools-panel" aria-label="MCP tools">
+    <!-- [04] MCP Tools & Cost Weights -->
+    <section class="hud-panel" aria-label="MCP tools">
       <div class="panel-hud-bar">
-        <span class="hud-kicker mono">TOOLS</span>
+        <div class="hud-heading-group">
+          <span class="hud-tab mono">[04] TOOLS</span>
+          <span class="hud-sublabel mono">COST WEIGHTS</span>
+        </div>
         <span id="rate-policy-meta" class="hud-meta mono">--</span>
       </div>
 
@@ -177,8 +192,8 @@
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <span class="mono">STEAM.CUBUS.SH</span>
-      <span id="footer-meta" class="mono">15S POLL</span>
+      <span class="mono">STEAMCP // STEAM.CUBUS.SH</span>
+      <span id="footer-meta" class="mono">POLL 15S</span>
     </div>
   </footer>
 

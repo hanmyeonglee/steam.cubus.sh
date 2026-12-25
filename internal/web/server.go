@@ -578,7 +578,7 @@ func NewHandler(deps Deps) http.Handler {
 
 		// Cookie-authenticated Auth UI & OAuth 2.1 consent routes
 		if deps.AuthStore != nil && deps.SessionManager != nil && deps.PasswordHasher != nil {
-			ui := newAuthUI(deps)
+			ui := newAuthUI(deps, cssVer)
 			ui.registerRoutes(mux)
 		}
 	}
