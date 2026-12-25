@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"strconv"
@@ -210,6 +211,9 @@ func Load(getenv func(string) string) (Config, error) {
 	if cfg.CrawlerInactiveRefreshDays, err = parseInt(getenv, "CRAWLER_INACTIVE_REFRESH_DAYS", 90, 1, 730); err != nil {
 		return Config{}, err
 	}
+	if cfg.CrawlerActiveRefreshDays > cfg.CrawlerInactiveRefreshDays {
+		return Config{}, fmt.Errorf("CRAWLER_ACTIVE_REFRESH_DAYS (%d) must be <= CRAWLER_INACTIVE_REFRESH_DAYS (%d)", cfg.CrawlerActiveRefreshDays, cfg.CrawlerInactiveRefreshDays)
+	}
 	if cfg.CrawlerIncrementalIntervalHours, err = parseInt(getenv, "CRAWLER_INCREMENTAL_INTERVAL_HOURS", 24, 1, 168); err != nil {
 		return Config{}, err
 	}
@@ -241,6 +245,14 @@ func Load(getenv func(string) string) (Config, error) {
 	cfg.MCPBearerToken = strings.TrimSpace(getenv("MCP_BEARER_TOKEN"))
 	if cfg.MCPAllowAnonymous, err = parseBool(getenv, "MCP_ALLOW_ANONYMOUS", false); err != nil {
 		return Config{}, err
+	}
+	if cfg.MCPAllowAnonymous && cfg.MCPBearerToken != "" {
+		return Config{}, fmt.Errorf("MCP_ALLOW_ANONYMOUS=true cannot be combined with non-empty MCP_BEARER_TOKEN")
+	}
+	if !cfg.MCPAllowAnonymous {
+		if err := validatePublicBaseURLTransport(cfg.PublicBaseURL); err != nil {
+			return Config{}, err
+		}
 	}
 	if cfg.MCPGlobalRatePS, err = parseInt(getenv, "MCP_GLOBAL_RATE_PER_SEC", 120, 1, 10_000); err != nil {
 		return Config{}, err
@@ -374,6 +386,24 @@ func normalizePublicBaseURL(raw string) (string, error) {
 		authority = "[" + host + "]"
 	}
 	return scheme + "://" + authority, nil
+}
+
+func validatePublicBaseURLTransport(normalized string) error {
+	u, err := url.Parse(normalized)
+	if err != nil {
+		return fmt.Errorf("PUBLIC_BASE_URL is not a valid URL: %w", err)
+	}
+	if strings.EqualFold(u.Scheme, "https") {
+		return nil
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "localhost" {
+		return nil
+	}
+	if addr, err := netip.ParseAddr(host); err == nil && addr.IsLoopback() {
+		return nil
+	}
+	return fmt.Errorf("PUBLIC_BASE_URL must use https:// (or loopback http://) when MCP_ALLOW_ANONYMOUS is false")
 }
 
 func validateInternalURL(name, raw string) error {

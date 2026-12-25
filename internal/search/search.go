@@ -19,6 +19,9 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/pgvector/pgvector-go"
+	"golang.org/x/sync/singleflight"
 
 	"steam.cubus.sh/internal/db"
 	"steam.cubus.sh/internal/gpuclient"
@@ -27,12 +30,23 @@ import (
 )
 
 const (
-	DefaultRRFK               = 60
-	ChannelCandidateLimit     = 200
-	DefaultCandidateLimit     = 100
-	MaxSearchLimit            = 100
-	MaxSearchOffset           = 5000
-	ExactFilterProbeThreshold = 4000
+	DefaultRRFK                = 60
+	ChannelCandidateLimit      = 200
+	DefaultCandidateLimit      = 100
+	MaxSearchLimit             = 100
+	MaxSearchOffset            = 5000
+	ExactFilterProbeThreshold  = 4000
+	defaultEmbedPhaseTimeout   = 8 * time.Second
+	defaultFilterProbeTimeout  = 500 * time.Millisecond
+	defaultCatalogStatsTTL     = 15 * time.Second
+	defaultCatalogStatsTimeout = 15 * time.Second
+)
+
+const (
+	hnswCapsUnknown int32 = 0
+	hnswCapsFull    int32 = 1 // ef_search + iterative_scan + max_scan_tuples
+	hnswCapsEFOnly  int32 = 2 // ef_search only (older pgvector)
+	hnswCapsNone    int32 = 3 // none supported
 )
 
 // SearchTrace captures optional phase timings attached to a search context for structured logs.
@@ -60,7 +74,10 @@ func searchTraceFromContext(ctx context.Context) *SearchTrace {
 	return t
 }
 
-var validAliasRe = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
+var (
+	validAliasRe = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
+	likeEscaper  = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+)
 
 // RankedItem represents one fused item returned by ReciprocalRankFusion.
 type RankedItem struct {
@@ -71,8 +88,7 @@ type RankedItem struct {
 
 // EscapeLike escapes backslash first, then SQL LIKE wildcards % and _.
 func EscapeLike(value string) string {
-	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
-	return "%" + r.Replace(value) + "%"
+	return "%" + likeEscaper.Replace(value) + "%"
 }
 
 // ReciprocalRankFusion fuses independent ranked appid lists deterministically.
@@ -81,8 +97,13 @@ func ReciprocalRankFusion(rankedLists map[string][]int64, k int, weights map[str
 		return nil, errors.New("RRF constant k must be > 0")
 	}
 
-	scores := make(map[int64]float64)
-	ranksByApp := make(map[int64]map[string]int)
+	totalEntries := 0
+	for _, appids := range rankedLists {
+		totalEntries += len(appids)
+	}
+	numChannels := len(rankedLists)
+	scores := make(map[int64]float64, totalEntries)
+	ranksByApp := make(map[int64]map[string]int, totalEntries)
 
 	for channel, appids := range rankedLists {
 		weight := 1.0
@@ -104,7 +125,7 @@ func ReciprocalRankFusion(rankedLists map[string][]int64, k int, weights map[str
 			rank++
 			scores[appid] += weight / float64(k+rank)
 			if ranksByApp[appid] == nil {
-				ranksByApp[appid] = make(map[string]int)
+				ranksByApp[appid] = make(map[string]int, numChannels)
 			}
 			ranksByApp[appid][channel] = rank
 		}
@@ -258,8 +279,12 @@ const titleSummarySelectCols = `
 `
 
 // HybridSQLParams holds the inputs for BuildHybridSearchSQL.
+// Binary HalfVector fields take precedence over legacy *VecLiteral strings when set.
 type HybridSQLParams struct {
 	TextQuery        string
+	TextVec          *pgvector.HalfVector
+	VisualVec        *pgvector.HalfVector
+	AudioVec         *pgvector.HalfVector
 	TextVecLiteral   string
 	VisualVecLiteral string
 	AudioVecLiteral  string
@@ -269,6 +294,16 @@ type HybridSQLParams struct {
 	Offset           int
 	RRFK             int
 	CandidateLimit   int
+}
+
+func resolveHalfvecParam(vec *pgvector.HalfVector, literal string) (any, bool) {
+	if vec != nil && len(vec.Slice()) > 0 {
+		return *vec, true
+	}
+	if literal != "" {
+		return literal, true
+	}
+	return nil, false
 }
 
 // BuildHybridSearchSQL builds the single-SQL hybrid RRF + FTS + HNSW/exact halfvec query.
@@ -357,9 +392,9 @@ func BuildHybridSearchSQL(in HybridSQLParams) (string, []any, []string, error) {
 		unionParts = append(unionParts, "SELECT appid, 'fts' AS channel, rnk FROM fts_ranks")
 	}
 
-	if in.TextVecLiteral != "" {
+	if textParam, ok := resolveHalfvecParam(in.TextVec, in.TextVecLiteral); ok {
 		activeChannels = append(activeChannels, "text")
-		pVec := nextParam(in.TextVecLiteral)
+		pVec := nextParam(textParam)
 		pCand := nextParam(in.CandidateLimit)
 		if useExactIDs {
 			ctes = append(ctes, fmt.Sprintf(`
@@ -401,9 +436,9 @@ func BuildHybridSearchSQL(in HybridSQLParams) (string, []any, []string, error) {
 		unionParts = append(unionParts, "SELECT appid, 'text' AS channel, rnk FROM text_vec_ranks")
 	}
 
-	if in.VisualVecLiteral != "" {
+	if visualParam, ok := resolveHalfvecParam(in.VisualVec, in.VisualVecLiteral); ok {
 		activeChannels = append(activeChannels, "visual")
-		pVec := nextParam(in.VisualVecLiteral)
+		pVec := nextParam(visualParam)
 		if useExactIDs {
 			pCand := nextParam(in.CandidateLimit)
 			ctes = append(ctes, fmt.Sprintf(`
@@ -455,9 +490,9 @@ func BuildHybridSearchSQL(in HybridSQLParams) (string, []any, []string, error) {
 		unionParts = append(unionParts, "SELECT appid, 'visual' AS channel, rnk FROM visual_vec_ranks")
 	}
 
-	if in.AudioVecLiteral != "" {
+	if audioParam, ok := resolveHalfvecParam(in.AudioVec, in.AudioVecLiteral); ok {
 		activeChannels = append(activeChannels, "audio")
-		pVec := nextParam(in.AudioVecLiteral)
+		pVec := nextParam(audioParam)
 		pCand := nextParam(in.CandidateLimit)
 		if useExactIDs {
 			ctes = append(ctes, fmt.Sprintf(`
@@ -613,41 +648,140 @@ type Engine interface {
 	GetCatalogStats(ctx context.Context, crawlerStatus models.CrawlerStatus, embedderStatus models.EmbedderStatus) (models.CatalogStats, error)
 }
 
+type catalogStatsSnapshot struct {
+	stats      models.CatalogStats
+	dbLast429  *time.Time
+	dbTotal429 int
+}
+
 // Service implements Engine backed by PostgreSQL + pgvector and centralized gpu-worker.
 type Service struct {
 	db       *db.Database
 	gpu      gpuclient.Embedder
 	rrfK     int
 	vecCache *vectorCache
+	hnswCaps atomic.Int32
+
+	statsMu      sync.RWMutex
+	statsSnap    catalogStatsSnapshot
+	statsExpires time.Time
+	statsGroup   singleflight.Group
+	statsTTL     time.Duration
+	statsLoader  func(context.Context) (catalogStatsSnapshot, error)
+
+	embedTimeout time.Duration
+	probeTimeout time.Duration
+	nowFn        func() time.Time
 }
 
 func NewService(database *db.Database, gpu gpuclient.Embedder) *Service {
 	return &Service{
-		db:       database,
-		gpu:      gpu,
-		rrfK:     DefaultRRFK,
-		vecCache: newVectorCache(defaultVectorCacheCapacity),
+		db:           database,
+		gpu:          gpu,
+		rrfK:         DefaultRRFK,
+		vecCache:     newVectorCache(defaultVectorCacheCapacity),
+		statsTTL:     defaultCatalogStatsTTL,
+		embedTimeout: defaultEmbedPhaseTimeout,
+		probeTimeout: defaultFilterProbeTimeout,
+		nowFn:        time.Now,
 	}
 }
 
-func setLocalPGConfig(ctx context.Context, tx pgx.Tx, spName, setting, value string) {
-	if _, err := tx.Exec(ctx, "SAVEPOINT "+spName); err != nil {
-		return
+func (s *Service) now() time.Time {
+	if s.nowFn != nil {
+		return s.nowFn()
 	}
-	if _, err := tx.Exec(ctx, "SELECT set_config($1, $2, true)", setting, value); err != nil {
-		_, _ = tx.Exec(ctx, "ROLLBACK TO SAVEPOINT "+spName)
-		return
-	}
-	_, _ = tx.Exec(ctx, "RELEASE SAVEPOINT "+spName)
+	return time.Now()
 }
 
-func configureHNSWSearch(ctx context.Context, tx pgx.Tx, hasFilters bool, efSearch int) {
-	if efSearch > 0 {
-		setLocalPGConfig(ctx, tx, "sp_hnsw_ef", "hnsw.ef_search", strconv.Itoa(efSearch))
+func (s *Service) getEmbedTimeout() time.Duration {
+	if s.embedTimeout > 0 {
+		return s.embedTimeout
 	}
+	return defaultEmbedPhaseTimeout
+}
+
+func (s *Service) getProbeTimeout() time.Duration {
+	if s.probeTimeout > 0 {
+		return s.probeTimeout
+	}
+	return defaultFilterProbeTimeout
+}
+
+func (s *Service) getStatsTTL() time.Duration {
+	if s.statsTTL > 0 {
+		return s.statsTTL
+	}
+	return defaultCatalogStatsTTL
+}
+
+type hnswExecer interface {
+	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
+}
+
+func (s *Service) configureHNSWSearch(ctx context.Context, tx hnswExecer, hasFilters bool, efSearch int) {
+	if efSearch <= 0 && !hasFilters {
+		return
+	}
+
+	switch s.hnswCaps.Load() {
+	case hnswCapsFull:
+		if hasFilters && efSearch > 0 {
+			_, _ = tx.Exec(ctx,
+				"SELECT set_config('hnsw.ef_search', $1, true), set_config('hnsw.iterative_scan', 'relaxed_order', true), set_config('hnsw.max_scan_tuples', '20000', true)",
+				strconv.Itoa(efSearch),
+			)
+		} else if efSearch > 0 {
+			_, _ = tx.Exec(ctx, "SELECT set_config('hnsw.ef_search', $1, true)", strconv.Itoa(efSearch))
+		} else {
+			_, _ = tx.Exec(ctx, "SELECT set_config('hnsw.iterative_scan', 'relaxed_order', true), set_config('hnsw.max_scan_tuples', '20000', true)")
+		}
+		return
+	case hnswCapsEFOnly:
+		if efSearch > 0 {
+			_, _ = tx.Exec(ctx, "SELECT set_config('hnsw.ef_search', $1, true)", strconv.Itoa(efSearch))
+		}
+		return
+	case hnswCapsNone:
+		return
+	}
+
+	// One-time capability probe inside a single savepoint; subsequent calls use 1 round-trip with no savepoint.
+	if _, err := tx.Exec(ctx, "SAVEPOINT sp_hnsw_probe"); err != nil {
+		return
+	}
+	efVal := efSearch
+	if efVal <= 0 {
+		efVal = 40
+	}
+	iterMode := "off"
 	if hasFilters {
-		setLocalPGConfig(ctx, tx, "sp_hnsw_iter", "hnsw.iterative_scan", "relaxed_order")
-		setLocalPGConfig(ctx, tx, "sp_hnsw_max", "hnsw.max_scan_tuples", "20000")
+		iterMode = "relaxed_order"
+	}
+	if _, err := tx.Exec(ctx,
+		"SELECT set_config('hnsw.ef_search', $1, true), set_config('hnsw.iterative_scan', $2, true), set_config('hnsw.max_scan_tuples', '20000', true)",
+		strconv.Itoa(efVal), iterMode,
+	); err == nil {
+		_, _ = tx.Exec(ctx, "RELEASE SAVEPOINT sp_hnsw_probe")
+		s.hnswCaps.Store(hnswCapsFull)
+		return
+	}
+
+	if _, err := tx.Exec(ctx, "ROLLBACK TO SAVEPOINT sp_hnsw_probe"); err != nil {
+		return
+	}
+	if _, err := tx.Exec(ctx, "SELECT set_config('hnsw.ef_search', $1, true)", strconv.Itoa(efVal)); err == nil {
+		_, _ = tx.Exec(ctx, "RELEASE SAVEPOINT sp_hnsw_probe")
+		if ctx.Err() == nil {
+			s.hnswCaps.Store(hnswCapsEFOnly)
+		}
+		return
+	}
+
+	_, _ = tx.Exec(ctx, "ROLLBACK TO SAVEPOINT sp_hnsw_probe")
+	_, _ = tx.Exec(ctx, "RELEASE SAVEPOINT sp_hnsw_probe")
+	if ctx.Err() == nil {
+		s.hnswCaps.Store(hnswCapsNone)
 	}
 }
 
@@ -656,16 +790,17 @@ func (s *Service) embedQueryCached(
 	channel, modelID, query string,
 	dim int,
 	embedFn func(context.Context, []string, gpuclient.Priority) ([][]float32, error),
-) (string, error) {
-	compute := func(c context.Context) (string, error) {
-		vecs, err := embedFn(c, []string{query}, gpuclient.PriorityHigh)
+) (pgvector.HalfVector, error) {
+	normQuery := normalizeVectorCacheQuery(query)
+	compute := func(c context.Context) (pgvector.HalfVector, error) {
+		vecs, err := embedFn(c, []string{normQuery}, gpuclient.PriorityHigh)
 		if err != nil {
-			return "", err
+			return pgvector.HalfVector{}, err
 		}
 		if len(vecs) == 0 {
-			return "", errors.New("gpu-worker returned empty vectors")
+			return pgvector.HalfVector{}, errors.New("gpu-worker returned empty vectors")
 		}
-		return db.FormatHalfvec(vecs[0], dim)
+		return db.NewHalfVector(vecs[0], dim)
 	}
 	if s.vecCache == nil {
 		return compute(ctx)
@@ -673,7 +808,7 @@ func (s *Service) embedQueryCached(
 	return s.vecCache.getOrCompute(ctx, vectorCacheKey{
 		channel: channel,
 		modelID: modelID,
-		query:   query,
+		query:   normQuery,
 	}, compute)
 }
 
@@ -689,7 +824,7 @@ func (s *Service) probeFilteredAppIDs(ctx context.Context, filterClauses []strin
 		strings.Join(filterClauses, " AND "),
 		len(params),
 	)
-	rows, err := s.db.Pool().Query(ctx, sql, params...)
+	rows, err := s.db.Query(ctx, sql, params...)
 	if err != nil {
 		return nil, err
 	}
@@ -729,7 +864,7 @@ func (s *Service) SearchTitles(ctx context.Context, params SearchParams) (models
 	}
 	hasFilters := len(filterClauses) > 0
 
-	var textVecLit, visualVecLit, audioVecLit string
+	var textVec, visualVec, audioVec *pgvector.HalfVector
 	var warnings []string
 	addWarning := func(w string) {
 		if !slices.Contains(warnings, w) {
@@ -749,7 +884,7 @@ func (s *Service) SearchTitles(ctx context.Context, params SearchParams) (models
 		if !gpuAvailable {
 			addWarning("gpu_worker_unavailable")
 		} else {
-			embedCtx, cancelEmbed := context.WithCancel(ctx)
+			embedCtx, cancelEmbed := context.WithTimeout(ctx, s.getEmbedTimeout())
 			defer cancelEmbed()
 
 			var (
@@ -757,6 +892,7 @@ func (s *Service) SearchTitles(ctx context.Context, params SearchParams) (models
 				embedWG      sync.WaitGroup
 				gpuElapsed   atomic.Int64
 				probeElapsed atomic.Int64
+				probeEmpty   atomic.Bool
 				textWarn     bool
 				visualWarn   bool
 				audioWarn    bool
@@ -769,11 +905,14 @@ func (s *Service) SearchTitles(ctx context.Context, params SearchParams) (models
 				go func() {
 					defer wg.Done()
 					t0 := time.Now()
-					ids, err := s.probeFilteredAppIDs(ctx, filterClauses, filterParams, ExactFilterProbeThreshold+1)
+					probeCtx, cancelProbe := context.WithTimeout(ctx, s.getProbeTimeout())
+					ids, err := s.probeFilteredAppIDs(probeCtx, filterClauses, filterParams, ExactFilterProbeThreshold+1)
+					cancelProbe()
 					probeElapsed.Store(time.Since(t0).Milliseconds())
 					probedIDs = ids
 					probeErr = err
 					if err == nil && len(ids) == 0 {
+						probeEmpty.Store(true)
 						cancelEmbed()
 					}
 				}()
@@ -785,45 +924,45 @@ func (s *Service) SearchTitles(ctx context.Context, params SearchParams) (models
 				embedWG.Add(1)
 				go func() {
 					defer embedWG.Done()
-					lit, err := s.embedQueryCached(embedCtx, "text", textModel, tq, db.TextEmbeddingDim, s.gpu.EmbedText)
+					vec, err := s.embedQueryCached(embedCtx, "text", textModel, tq, db.TextEmbeddingDim, s.gpu.EmbedText)
 					if err != nil {
-						if embedCtx.Err() == nil {
+						if !probeEmpty.Load() && ctx.Err() == nil {
 							slog.Warn("text vector query degraded to FTS", "err", err)
 							textWarn = true
 						}
 						return
 					}
-					textVecLit = lit
+					textVec = &vec
 				}()
 			}
 			if vq != "" {
 				embedWG.Add(1)
 				go func() {
 					defer embedWG.Done()
-					lit, err := s.embedQueryCached(embedCtx, "visual", visualModel, vq, db.VisualEmbeddingDim, s.gpu.EmbedImageText)
+					vec, err := s.embedQueryCached(embedCtx, "visual", visualModel, vq, db.VisualEmbeddingDim, s.gpu.EmbedImageText)
 					if err != nil {
-						if embedCtx.Err() == nil {
+						if !probeEmpty.Load() && ctx.Err() == nil {
 							slog.Warn("visual vector query unavailable", "err", err)
 							visualWarn = true
 						}
 						return
 					}
-					visualVecLit = lit
+					visualVec = &vec
 				}()
 			}
 			if aq != "" {
 				embedWG.Add(1)
 				go func() {
 					defer embedWG.Done()
-					lit, err := s.embedQueryCached(embedCtx, "audio", audioModel, aq, db.AudioEmbeddingDim, s.gpu.EmbedAudioText)
+					vec, err := s.embedQueryCached(embedCtx, "audio", audioModel, aq, db.AudioEmbeddingDim, s.gpu.EmbedAudioText)
 					if err != nil {
-						if embedCtx.Err() == nil {
+						if !probeEmpty.Load() && ctx.Err() == nil {
 							slog.Warn("audio vector query unavailable", "err", err)
 							audioWarn = true
 						}
 						return
 					}
-					audioVecLit = lit
+					audioVec = &vec
 				}()
 			}
 			wg.Add(1)
@@ -868,6 +1007,21 @@ func (s *Service) SearchTitles(ctx context.Context, params SearchParams) (models
 		}
 	}
 
+	// Visual/audio-only queries must not fall through to Browse mode when GPU embeddings are unavailable.
+	if tq == "" && (vq != "" || aq != "") && textVec == nil && visualVec == nil && audioVec == nil {
+		if trace != nil {
+			trace.FilterMode = "gpu_unavailable"
+		}
+		return models.SearchResult{
+			Hits:           []models.SearchHit{},
+			Total:          0,
+			Limit:          limit,
+			Offset:         offset,
+			ActiveChannels: []string{},
+			Warnings:       warnings,
+		}, nil
+	}
+
 	var exactIDs []int64
 	if didProbe && probeErr == nil && len(probedIDs) > 0 && len(probedIDs) <= ExactFilterProbeThreshold {
 		exactIDs = probedIDs
@@ -892,16 +1046,16 @@ func (s *Service) SearchTitles(ctx context.Context, params SearchParams) (models
 
 	candidateLimit := max(DefaultCandidateLimit, min(ChannelCandidateLimit, (limit+offset)*2))
 	sqlStr, sqlParams, activeChannels, err := BuildHybridSearchSQL(HybridSQLParams{
-		TextQuery:        tq,
-		TextVecLiteral:   textVecLit,
-		VisualVecLiteral: visualVecLit,
-		AudioVecLiteral:  audioVecLit,
-		Filters:          params.Filters,
-		FilteredAppIDs:   exactIDs,
-		Limit:            limit,
-		Offset:           offset,
-		RRFK:             s.rrfK,
-		CandidateLimit:   candidateLimit,
+		TextQuery:      tq,
+		TextVec:        textVec,
+		VisualVec:      visualVec,
+		AudioVec:       audioVec,
+		Filters:        params.Filters,
+		FilteredAppIDs: exactIDs,
+		Limit:          limit,
+		Offset:         offset,
+		RRFK:           s.rrfK,
+		CandidateLimit: candidateLimit,
 	})
 	if err != nil {
 		return models.SearchResult{}, err
@@ -913,11 +1067,11 @@ func (s *Service) SearchTitles(ctx context.Context, params SearchParams) (models
 			trace.DBMS = time.Since(dbStart).Milliseconds()
 		}()
 	}
-	tx, err := s.db.Pool().BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+	tx, err := s.db.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
 	if err != nil {
 		return models.SearchResult{}, err
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
+	defer db.RollbackTx(ctx, tx)
 
 	hasVisual := slices.Contains(activeChannels, "visual")
 	hasVectorChan := slices.Contains(activeChannels, "text") || hasVisual || slices.Contains(activeChannels, "audio")
@@ -926,7 +1080,7 @@ func (s *Service) SearchTitles(ctx context.Context, params SearchParams) (models
 		if hasVisual {
 			efSearch = max(efSearch, candidateLimit*2)
 		}
-		configureHNSWSearch(ctx, tx, hasFilters, efSearch)
+		s.configureHNSWSearch(ctx, tx, hasFilters, efSearch)
 	}
 
 	rows, err := tx.Query(ctx, sqlStr, sqlParams...)
@@ -951,16 +1105,16 @@ func (s *Service) SearchTitles(ctx context.Context, params SearchParams) (models
 
 	if len(hits) == 0 && offset > 0 {
 		countSQL, countParams, _, err := BuildHybridSearchSQL(HybridSQLParams{
-			TextQuery:        tq,
-			TextVecLiteral:   textVecLit,
-			VisualVecLiteral: visualVecLit,
-			AudioVecLiteral:  audioVecLit,
-			Filters:          params.Filters,
-			FilteredAppIDs:   exactIDs,
-			Limit:            1,
-			Offset:           0,
-			RRFK:             s.rrfK,
-			CandidateLimit:   candidateLimit,
+			TextQuery:      tq,
+			TextVec:        textVec,
+			VisualVec:      visualVec,
+			AudioVec:       audioVec,
+			Filters:        params.Filters,
+			FilteredAppIDs: exactIDs,
+			Limit:          1,
+			Offset:         0,
+			RRFK:           s.rrfK,
+			CandidateLimit: candidateLimit,
 		})
 		if err == nil {
 			cRows, cErr := tx.Query(ctx, countSQL, countParams...)
@@ -990,6 +1144,18 @@ func (s *Service) SearchTitles(ctx context.Context, params SearchParams) (models
 	}, nil
 }
 
+// resolveSeedTitleByNameSQL keeps WHERE purely trigram-indexable (ILIKE) while preserving exact-match ORDER BY priority.
+const resolveSeedTitleByNameSQL = `
+	SELECT ` + titleSummarySelectCols + `
+	FROM titles t
+	WHERE t.name ILIKE $2 ESCAPE '\'
+	   OR t.name_ko ILIKE $2 ESCAPE '\'
+	ORDER BY (LOWER(t.name) = LOWER($1) OR LOWER(t.name_ko) = LOWER($1)) DESC,
+	         GREATEST(similarity(t.name, $1), similarity(t.name_ko, $1)) DESC,
+	         t.reviews_total DESC
+	LIMIT 1
+`
+
 func (s *Service) resolveSeedTitle(ctx context.Context, tx pgx.Tx, appidOrTitle string) (*models.TitleSummary, error) {
 	cleaned := strings.TrimSpace(appidOrTitle)
 	if cleaned == "" {
@@ -1011,21 +1177,7 @@ func (s *Service) resolveSeedTitle(ctx context.Context, tx pgx.Tx, appidOrTitle 
 	}
 
 	likePat := EscapeLike(cleaned)
-	row := tx.QueryRow(ctx,
-		fmt.Sprintf(`
-			SELECT %s
-			FROM titles t
-			WHERE LOWER(t.name) = LOWER($1)
-			   OR LOWER(t.name_ko) = LOWER($1)
-			   OR t.name ILIKE $2 ESCAPE '\'
-			   OR t.name_ko ILIKE $2 ESCAPE '\'
-			ORDER BY (LOWER(t.name) = LOWER($1) OR LOWER(t.name_ko) = LOWER($1)) DESC,
-			         GREATEST(similarity(t.name, $1), similarity(t.name_ko, $1)) DESC,
-			         t.reviews_total DESC
-			LIMIT 1
-		`, titleSummarySelectCols),
-		cleaned, likePat,
-	)
+	row := tx.QueryRow(ctx, resolveSeedTitleByNameSQL, cleaned, likePat)
 	summary, err := scanTitleSummary(row)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
@@ -1042,7 +1194,7 @@ func (s *Service) FindSimilarTitles(ctx context.Context, appidOrTitle string, ch
 		clampedLimit = 20
 	}
 
-	requested := make(map[string]bool)
+	requested := make(map[string]bool, len(channels))
 	for _, ch := range channels {
 		c := strings.ToLower(strings.TrimSpace(ch))
 		if c == "text" || c == "visual" || c == "audio" {
@@ -1050,11 +1202,11 @@ func (s *Service) FindSimilarTitles(ctx context.Context, appidOrTitle string, ch
 		}
 	}
 
-	tx, err := s.db.Pool().BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+	tx, err := s.db.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
+	defer db.RollbackTx(ctx, tx)
 
 	seed, err := s.resolveSeedTitle(ctx, tx, appidOrTitle)
 	if err != nil || seed == nil {
@@ -1063,16 +1215,16 @@ func (s *Service) FindSimilarTitles(ctx context.Context, appidOrTitle string, ch
 
 	candLimit := max(DefaultCandidateLimit, min(ChannelCandidateLimit, clampedLimit*4))
 	if len(requested) > 0 {
-		configureHNSWSearch(ctx, tx, false, max(80, candLimit+8))
+		s.configureHNSWSearch(ctx, tx, false, max(80, candLimit+8))
 	}
 
-	rankedLists := make(map[string][]int64)
-	collectIDs := func(rows pgx.Rows, err error) ([]int64, error) {
+	rankedLists := make(map[string][]int64, len(requested)+1)
+	collectIDs := func(rows pgx.Rows, err error, capHint int) ([]int64, error) {
 		if err != nil {
 			return nil, err
 		}
 		defer rows.Close()
-		var ids []int64
+		ids := make([]int64, 0, max(0, capHint))
 		for rows.Next() {
 			var id int64
 			if err := rows.Scan(&id); err != nil {
@@ -1084,77 +1236,114 @@ func (s *Service) FindSimilarTitles(ctx context.Context, appidOrTitle string, ch
 	}
 
 	if requested["text"] {
-		rows, err := tx.Query(ctx,
-			`SELECT other.appid
-			 FROM title_embeddings_text other
-			 WHERE other.appid <> $1
-			   AND EXISTS (SELECT 1 FROM title_embeddings_text WHERE appid = $1)
-			 ORDER BY other.embedding <=> (SELECT embedding FROM title_embeddings_text WHERE appid = $1) ASC
-			 LIMIT $2`,
-			seed.AppID, candLimit,
-		)
-		ids, err := collectIDs(rows, err)
-		if err != nil {
+		var seedVec pgvector.HalfVector
+		err := tx.QueryRow(ctx, `SELECT embedding FROM title_embeddings_text WHERE appid = $1`, seed.AppID).Scan(&seedVec)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return nil, err
 		}
-		if len(ids) > 0 {
-			rankedLists["text"] = ids
+		if err == nil && len(seedVec.Slice()) > 0 {
+			rows, qerr := tx.Query(ctx,
+				`SELECT other.appid
+				 FROM title_embeddings_text other
+				 WHERE other.appid <> $1
+				 ORDER BY other.embedding <=> $2::halfvec ASC
+				 LIMIT $3`,
+				seed.AppID, seedVec, candLimit,
+			)
+			ids, err := collectIDs(rows, qerr, candLimit)
+			if err != nil {
+				return nil, err
+			}
+			if len(ids) > 0 {
+				rankedLists["text"] = ids
+			}
 		}
 	}
 
 	if requested["visual"] {
 		perFrameLimit := max(50, candLimit/2)
-		rows, err := tx.Query(ctx,
-			`WITH seed_frames AS (
-				SELECT embedding
-				FROM title_embeddings_visual
-				WHERE appid = $1
-				ORDER BY id ASC
-				LIMIT 4
-			),
-			matches AS (
-				SELECT m.appid, m.dist
-				FROM seed_frames sf
-				CROSS JOIN LATERAL (
-					SELECT other.appid, (other.embedding <=> sf.embedding) AS dist
-					FROM title_embeddings_visual other
-					WHERE other.appid <> $1
-					ORDER BY other.embedding <=> sf.embedding ASC
-					LIMIT $2
-				) m
-			)
-			SELECT appid
-			FROM matches
-			GROUP BY appid
-			ORDER BY MIN(dist) ASC, appid ASC
-			LIMIT $3`,
-			seed.AppID, perFrameLimit, candLimit,
+		seedRows, err := tx.Query(ctx,
+			`SELECT embedding
+			 FROM title_embeddings_visual
+			 WHERE appid = $1
+			 ORDER BY id ASC
+			 LIMIT 4`,
+			seed.AppID,
 		)
-		ids, err := collectIDs(rows, err)
 		if err != nil {
 			return nil, err
 		}
-		if len(ids) > 0 {
-			rankedLists["visual"] = ids
+		seedFrames := make([]pgvector.HalfVector, 0, 4)
+		for seedRows.Next() {
+			var fv pgvector.HalfVector
+			if err := seedRows.Scan(&fv); err != nil {
+				seedRows.Close()
+				return nil, err
+			}
+			if len(fv.Slice()) > 0 {
+				seedFrames = append(seedFrames, fv)
+			}
+		}
+		seedRows.Close()
+		if err := seedRows.Err(); err != nil {
+			return nil, err
+		}
+
+		if len(seedFrames) > 0 {
+			rows, qerr := tx.Query(ctx,
+				`WITH seed_frames AS (
+					SELECT unnest($2::halfvec[]) AS embedding
+				),
+				matches AS (
+					SELECT m.appid, m.dist
+					FROM seed_frames sf
+					CROSS JOIN LATERAL (
+						SELECT other.appid, (other.embedding <=> sf.embedding) AS dist
+						FROM title_embeddings_visual other
+						WHERE other.appid <> $1
+						ORDER BY other.embedding <=> sf.embedding ASC
+						LIMIT $3
+					) m
+				)
+				SELECT appid
+				FROM matches
+				GROUP BY appid
+				ORDER BY MIN(dist) ASC, appid ASC
+				LIMIT $4`,
+				seed.AppID, seedFrames, perFrameLimit, candLimit,
+			)
+			ids, err := collectIDs(rows, qerr, candLimit)
+			if err != nil {
+				return nil, err
+			}
+			if len(ids) > 0 {
+				rankedLists["visual"] = ids
+			}
 		}
 	}
 
 	if requested["audio"] {
-		rows, err := tx.Query(ctx,
-			`SELECT other.appid
-			 FROM title_embeddings_audio other
-			 WHERE other.appid <> $1
-			   AND EXISTS (SELECT 1 FROM title_embeddings_audio WHERE appid = $1)
-			 ORDER BY other.embedding <=> (SELECT embedding FROM title_embeddings_audio WHERE appid = $1) ASC
-			 LIMIT $2`,
-			seed.AppID, candLimit,
-		)
-		ids, err := collectIDs(rows, err)
-		if err != nil {
+		var seedVec pgvector.HalfVector
+		err := tx.QueryRow(ctx, `SELECT embedding FROM title_embeddings_audio WHERE appid = $1`, seed.AppID).Scan(&seedVec)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return nil, err
 		}
-		if len(ids) > 0 {
-			rankedLists["audio"] = ids
+		if err == nil && len(seedVec.Slice()) > 0 {
+			rows, qerr := tx.Query(ctx,
+				`SELECT other.appid
+				 FROM title_embeddings_audio other
+				 WHERE other.appid <> $1
+				 ORDER BY other.embedding <=> $2::halfvec ASC
+				 LIMIT $3`,
+				seed.AppID, seedVec, candLimit,
+			)
+			ids, err := collectIDs(rows, qerr, candLimit)
+			if err != nil {
+				return nil, err
+			}
+			if len(ids) > 0 {
+				rankedLists["audio"] = ids
+			}
 		}
 	}
 
@@ -1168,7 +1357,7 @@ func (s *Service) FindSimilarTitles(ctx context.Context, appidOrTitle string, ch
 			 LIMIT $2`,
 			seed.AppID, ChannelCandidateLimit,
 		)
-		ids, err := collectIDs(rows, err)
+		ids, err := collectIDs(rows, err, ChannelCandidateLimit)
 		if err != nil {
 			return nil, err
 		}
@@ -1243,12 +1432,6 @@ func (s *Service) FindSimilarTitles(ctx context.Context, appidOrTitle string, ch
 }
 
 func (s *Service) GetTitleDetails(ctx context.Context, appid int64) (*models.TitleDetails, error) {
-	tx, err := s.db.Pool().BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
 	var summary models.TitleSummary
 	var relDate *time.Time
 	var devsRaw, pubsRaw, genresRaw, catsRaw, deckRaw, ssRaw, gifsRaw []byte
@@ -1256,7 +1439,7 @@ func (s *Service) GetTitleDetails(ctx context.Context, appid int64) (*models.Tit
 	var aboutTheGame, supportedLangs, microURL, hlsURL string
 	var lastMod, updatedAt *time.Time
 
-	err = tx.QueryRow(ctx,
+	err := s.db.QueryRow(ctx,
 		fmt.Sprintf(`SELECT %s,
 			t.about_the_game, t.categories, t.supported_languages, t.deck_details_json,
 			t.screenshots_json, t.inline_gifs_json, t.microtrailer_url, t.trailer_hls_url,
@@ -1314,93 +1497,140 @@ func (s *Service) GetTitleDetails(ctx context.Context, appid int64) (*models.Tit
 	}
 
 	// Related apps
-	if rows, err := tx.Query(ctx, "SELECT appid, parent_appid, app_type, name FROM related_apps WHERE parent_appid = $1 ORDER BY app_type, appid", appid); err == nil {
-		for rows.Next() {
-			var r models.RelatedApp
-			if err := rows.Scan(&r.AppID, &r.ParentAppID, &r.AppType, &r.Name); err == nil {
-				details.RelatedApps = append(details.RelatedApps, r)
-			}
+	rows, err := s.db.Query(ctx, "SELECT appid, parent_appid, app_type, name FROM related_apps WHERE parent_appid = $1 ORDER BY app_type, appid", appid)
+	if err != nil {
+		return nil, fmt.Errorf("query related_apps for appid %d: %w", appid, err)
+	}
+	for rows.Next() {
+		var r models.RelatedApp
+		if err := rows.Scan(&r.AppID, &r.ParentAppID, &r.AppType, &r.Name); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("scan related_apps for appid %d: %w", appid, err)
 		}
-		rows.Close()
+		details.RelatedApps = append(details.RelatedApps, r)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate related_apps for appid %d: %w", appid, err)
 	}
 
 	// Tags
-	if rows, err := tx.Query(ctx,
+	rows, err = s.db.Query(ctx,
 		`SELECT tg.tag_id, tg.name_en, tg.name_ko, tt.weight
 		 FROM title_tags tt JOIN tags tg ON tg.tag_id = tt.tag_id
-		 WHERE tt.appid = $1 ORDER BY tt.weight DESC, tg.tag_id ASC`, appid); err == nil {
-		for rows.Next() {
-			var ti models.TagInfo
-			if err := rows.Scan(&ti.TagID, &ti.NameEN, &ti.NameKO, &ti.Weight); err == nil {
-				details.Tags = append(details.Tags, ti)
-			}
+		 WHERE tt.appid = $1 ORDER BY tt.weight DESC, tg.tag_id ASC`, appid)
+	if err != nil {
+		return nil, fmt.Errorf("query title_tags for appid %d: %w", appid, err)
+	}
+	for rows.Next() {
+		var ti models.TagInfo
+		if err := rows.Scan(&ti.TagID, &ti.NameEN, &ti.NameKO, &ti.Weight); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("scan title_tags for appid %d: %w", appid, err)
 		}
-		rows.Close()
+		details.Tags = append(details.Tags, ti)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate title_tags for appid %d: %w", appid, err)
 	}
 
 	// Reviews EN, KO, Negative
-	scanReviews := func(query string) []models.ReviewItem {
+	scanReviews := func(section, query string) ([]models.ReviewItem, error) {
 		out := []models.ReviewItem{}
-		rows, err := tx.Query(ctx, query, appid)
-		if err != nil {
-			return out
+		rRows, qerr := s.db.Query(ctx, query, appid)
+		if qerr != nil {
+			return nil, fmt.Errorf("query %s for appid %d: %w", section, appid, qerr)
 		}
-		defer rows.Close()
-		for rows.Next() {
+		defer rRows.Close()
+		for rRows.Next() {
 			var r models.ReviewItem
-			if err := rows.Scan(&r.RecommendationID, &r.AppID, &r.Language, &r.VotedUp, &r.ReviewText,
-				&r.VotesUp, &r.PlaytimeForeverMin, &r.PlaytimeAtReviewMin, &r.WrittenDuringEarlyAccess, &r.SteamDeck, &r.CreatedAt); err == nil {
-				out = append(out, r)
+			if serr := rRows.Scan(&r.RecommendationID, &r.AppID, &r.Language, &r.VotedUp, &r.ReviewText,
+				&r.VotesUp, &r.PlaytimeForeverMin, &r.PlaytimeAtReviewMin, &r.WrittenDuringEarlyAccess, &r.SteamDeck, &r.CreatedAt); serr != nil {
+				return nil, fmt.Errorf("scan %s for appid %d: %w", section, appid, serr)
 			}
+			out = append(out, r)
 		}
-		return out
+		if rerr := rRows.Err(); rerr != nil {
+			return nil, fmt.Errorf("iterate %s for appid %d: %w", section, appid, rerr)
+		}
+		return out, nil
 	}
-	details.ReviewsEN = scanReviews(`SELECT recommendation_id, appid, language, voted_up, review_text, votes_up, playtime_forever_min, playtime_at_review_min, written_during_early_access, steam_deck, created_at FROM reviews WHERE appid = $1 AND language = 'english' ORDER BY votes_up DESC, created_at DESC NULLS LAST LIMIT 10`)
-	details.ReviewsKO = scanReviews(`SELECT recommendation_id, appid, language, voted_up, review_text, votes_up, playtime_forever_min, playtime_at_review_min, written_during_early_access, steam_deck, created_at FROM reviews WHERE appid = $1 AND language = 'koreana' ORDER BY votes_up DESC, created_at DESC NULLS LAST LIMIT 10`)
-	details.ReviewsNegative = scanReviews(`SELECT recommendation_id, appid, language, voted_up, review_text, votes_up, playtime_forever_min, playtime_at_review_min, written_during_early_access, steam_deck, created_at FROM reviews WHERE appid = $1 AND voted_up = FALSE ORDER BY votes_up DESC, created_at DESC NULLS LAST LIMIT 10`)
+	if details.ReviewsEN, err = scanReviews("reviews_en", `SELECT recommendation_id, appid, language, voted_up, review_text, votes_up, playtime_forever_min, playtime_at_review_min, written_during_early_access, steam_deck, created_at FROM reviews WHERE appid = $1 AND language = 'english' ORDER BY votes_up DESC, created_at DESC NULLS LAST LIMIT 10`); err != nil {
+		return nil, err
+	}
+	if details.ReviewsKO, err = scanReviews("reviews_ko", `SELECT recommendation_id, appid, language, voted_up, review_text, votes_up, playtime_forever_min, playtime_at_review_min, written_during_early_access, steam_deck, created_at FROM reviews WHERE appid = $1 AND language = 'koreana' ORDER BY votes_up DESC, created_at DESC NULLS LAST LIMIT 10`); err != nil {
+		return nil, err
+	}
+	if details.ReviewsNegative, err = scanReviews("reviews_negative", `SELECT recommendation_id, appid, language, voted_up, review_text, votes_up, playtime_forever_min, playtime_at_review_min, written_during_early_access, steam_deck, created_at FROM reviews WHERE appid = $1 AND voted_up = FALSE ORDER BY votes_up DESC, created_at DESC NULLS LAST LIMIT 10`); err != nil {
+		return nil, err
+	}
 
 	// Achievements
-	if rows, err := tx.Query(ctx, `SELECT api_name, display_name, description, global_percent FROM achievements WHERE appid = $1 ORDER BY global_percent DESC NULLS LAST, api_name ASC LIMIT 50`, appid); err == nil {
-		for rows.Next() {
-			var a models.AchievementItem
-			if err := rows.Scan(&a.APIName, &a.DisplayName, &a.Description, &a.GlobalPercent); err == nil {
-				details.Achievements.Items = append(details.Achievements.Items, a)
-			}
-		}
-		rows.Close()
+	rows, err = s.db.Query(ctx, `SELECT api_name, display_name, description, global_percent FROM achievements WHERE appid = $1 ORDER BY global_percent DESC NULLS LAST, api_name ASC LIMIT 50`, appid)
+	if err != nil {
+		return nil, fmt.Errorf("query achievements for appid %d: %w", appid, err)
 	}
+	for rows.Next() {
+		var a models.AchievementItem
+		if err := rows.Scan(&a.APIName, &a.DisplayName, &a.Description, &a.GlobalPercent); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("scan achievements for appid %d: %w", appid, err)
+		}
+		details.Achievements.Items = append(details.Achievements.Items, a)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate achievements for appid %d: %w", appid, err)
+	}
+
 	var avgPct, minPct *float64
-	if err := tx.QueryRow(ctx, `SELECT COUNT(*), AVG(global_percent), MIN(global_percent) FROM achievements WHERE appid = $1`, appid).Scan(&details.Achievements.TotalCount, &avgPct, &minPct); err == nil {
-		if avgPct != nil {
-			v := math.Round(*avgPct*100) / 100
-			details.Achievements.AvgGlobalPercent = &v
-		}
-		if minPct != nil {
-			v := math.Round(*minPct*100) / 100
-			details.Achievements.RarestGlobalPercent = &v
-		}
+	if err := s.db.QueryRow(ctx, `SELECT COUNT(*), AVG(global_percent), MIN(global_percent) FROM achievements WHERE appid = $1`, appid).Scan(&details.Achievements.TotalCount, &avgPct, &minPct); err != nil {
+		return nil, fmt.Errorf("query achievement summary for appid %d: %w", appid, err)
+	}
+	if avgPct != nil {
+		v := math.Round(*avgPct*100) / 100
+		details.Achievements.AvgGlobalPercent = &v
+	}
+	if minPct != nil {
+		v := math.Round(*minPct*100) / 100
+		details.Achievements.RarestGlobalPercent = &v
 	}
 
 	// Patch notes
-	if rows, err := tx.Query(ctx, `SELECT gid, title, contents_snippet, published_at FROM patch_notes WHERE appid = $1 ORDER BY published_at DESC NULLS LAST LIMIT 10`, appid); err == nil {
-		for rows.Next() {
-			var p models.PatchNoteItem
-			if err := rows.Scan(&p.GID, &p.Title, &p.ContentsSnippet, &p.PublishedAt); err == nil {
-				details.PatchNotes = append(details.PatchNotes, p)
-			}
+	rows, err = s.db.Query(ctx, `SELECT gid, title, contents_snippet, published_at FROM patch_notes WHERE appid = $1 ORDER BY published_at DESC NULLS LAST LIMIT 10`, appid)
+	if err != nil {
+		return nil, fmt.Errorf("query patch_notes for appid %d: %w", appid, err)
+	}
+	for rows.Next() {
+		var p models.PatchNoteItem
+		if err := rows.Scan(&p.GID, &p.Title, &p.ContentsSnippet, &p.PublishedAt); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("scan patch_notes for appid %d: %w", appid, err)
 		}
-		rows.Close()
+		details.PatchNotes = append(details.PatchNotes, p)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate patch_notes for appid %d: %w", appid, err)
 	}
 
 	// Similar appids
-	if rows, err := tx.Query(ctx, `SELECT similar_appid FROM similar_titles WHERE appid = $1 ORDER BY rank ASC LIMIT 20`, appid); err == nil {
-		for rows.Next() {
-			var simID int64
-			if err := rows.Scan(&simID); err == nil {
-				details.SimilarAppIDs = append(details.SimilarAppIDs, simID)
-			}
+	rows, err = s.db.Query(ctx, `SELECT similar_appid FROM similar_titles WHERE appid = $1 ORDER BY rank ASC LIMIT 20`, appid)
+	if err != nil {
+		return nil, fmt.Errorf("query similar_titles for appid %d: %w", appid, err)
+	}
+	for rows.Next() {
+		var simID int64
+		if err := rows.Scan(&simID); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("scan similar_titles for appid %d: %w", appid, err)
 		}
-		rows.Close()
+		details.SimilarAppIDs = append(details.SimilarAppIDs, simID)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate similar_titles for appid %d: %w", appid, err)
 	}
 
 	return details, nil
@@ -1420,7 +1650,7 @@ func (s *Service) GetTitleVisualURLs(ctx context.Context, appid int64, maxImages
 	clamped := max(1, min(maxImages, 20))
 	var headerURL string
 	var ssRaw, gifRaw []byte
-	err := s.db.Pool().QueryRow(ctx,
+	err := s.db.QueryRow(ctx,
 		`SELECT header_image_url, screenshots_json, inline_gifs_json FROM titles WHERE appid = $1`,
 		appid,
 	).Scan(&headerURL, &ssRaw, &gifRaw)
@@ -1458,39 +1688,56 @@ func (s *Service) GetTitleVisualURLs(ctx context.Context, appid int64, maxImages
 	return assets, nil
 }
 
-func (s *Service) GetCatalogStats(ctx context.Context, crawlerStatus models.CrawlerStatus, embedderStatus models.EmbedderStatus) (models.CatalogStats, error) {
+const catalogStatsSQL = `
+	SELECT
+		(SELECT COUNT(*) FROM titles),
+		cs.basic_synced,
+		cs.details_synced,
+		cs.reviews_synced,
+		cs.extras_synced,
+		cs.error_titles,
+		(SELECT COUNT(*) FROM related_apps),
+		(SELECT COUNT(*) FROM tags),
+		(SELECT COUNT(*) FROM reviews),
+		(SELECT COUNT(*) FROM achievements),
+		(SELECT COUNT(*) FROM patch_notes),
+		(SELECT COUNT(*) FROM similar_titles),
+		(SELECT COUNT(*) FROM title_embeddings_text),
+		vis.visual_titles,
+		vis.visual_frames,
+		(SELECT COUNT(*) FROM title_embeddings_audio)
+	FROM (
+		SELECT
+			COUNT(*) FILTER (WHERE basic_synced_at IS NOT NULL) AS basic_synced,
+			COUNT(*) FILTER (WHERE details_synced_at IS NOT NULL) AS details_synced,
+			COUNT(*) FILTER (WHERE reviews_synced_at IS NOT NULL) AS reviews_synced,
+			COUNT(*) FILTER (WHERE extras_synced_at IS NOT NULL) AS extras_synced,
+			COUNT(*) FILTER (WHERE consecutive_errors > 0) AS error_titles
+		FROM crawl_state
+	) cs
+	CROSS JOIN (
+		SELECT
+			COUNT(DISTINCT appid) AS visual_titles,
+			COUNT(*) AS visual_frames
+		FROM title_embeddings_visual
+	) vis
+`
+
+func (s *Service) loadCatalogStatsSnapshot(ctx context.Context) (catalogStatsSnapshot, error) {
 	rt, err := s.db.GetRuntimeSettings(ctx)
 	if err != nil {
-		return models.CatalogStats{}, err
+		return catalogStatsSnapshot{}, err
 	}
 
 	var st models.CatalogStats
-	err = s.db.Pool().QueryRow(ctx, `
-		SELECT
-			(SELECT COUNT(*) FROM titles),
-			(SELECT COUNT(*) FROM crawl_state WHERE basic_synced_at IS NOT NULL),
-			(SELECT COUNT(*) FROM crawl_state WHERE details_synced_at IS NOT NULL),
-			(SELECT COUNT(*) FROM crawl_state WHERE reviews_synced_at IS NOT NULL),
-			(SELECT COUNT(*) FROM crawl_state WHERE extras_synced_at IS NOT NULL),
-			(SELECT COUNT(*) FROM crawl_state WHERE consecutive_errors > 0),
-			(SELECT COUNT(*) FROM related_apps),
-			(SELECT COUNT(*) FROM tags),
-			(SELECT COUNT(*) FROM reviews),
-			(SELECT COUNT(*) FROM achievements),
-			(SELECT COUNT(*) FROM patch_notes),
-			(SELECT COUNT(*) FROM similar_titles),
-			(SELECT COUNT(*) FROM title_embeddings_text),
-			(SELECT COUNT(DISTINCT appid) FROM title_embeddings_visual),
-			(SELECT COUNT(*) FROM title_embeddings_visual),
-			(SELECT COUNT(*) FROM title_embeddings_audio)
-	`).Scan(
+	err = s.db.QueryRow(ctx, catalogStatsSQL).Scan(
 		&st.TotalTitles, &st.BasicSynced, &st.DetailsSynced, &st.ReviewsSynced, &st.ExtrasSynced,
 		&st.ErrorTitles, &st.RelatedAppsCount, &st.TagsCount, &st.ReviewsCount, &st.AchievementsCount,
 		&st.PatchNotesCount, &st.SimilarTitlesCount, &st.TextEmbedded, &st.VisualEmbeddedTitles,
 		&st.VisualEmbeddedFrames, &st.AudioEmbedded,
 	)
 	if err != nil {
-		return models.CatalogStats{}, err
+		return catalogStatsSnapshot{}, err
 	}
 
 	var dbLast429 *time.Time
@@ -1507,15 +1754,86 @@ func (s *Service) GetCatalogStats(ctx context.Context, crawlerStatus models.Craw
 	}
 
 	st.RuntimeSettings = rt
+	return catalogStatsSnapshot{
+		stats:      st,
+		dbLast429:  dbLast429,
+		dbTotal429: dbTotal429,
+	}, nil
+}
+
+func overlayLiveCatalogStatus(snap catalogStatsSnapshot, crawlerStatus models.CrawlerStatus, embedderStatus models.EmbedderStatus) models.CatalogStats {
+	st := snap.stats
+	if st.RuntimeSettings.UpdatedAt != nil {
+		ts := *st.RuntimeSettings.UpdatedAt
+		st.RuntimeSettings.UpdatedAt = &ts
+	}
 	st.Crawler = crawlerStatus
 	st.Embedder = embedderStatus
 	if crawlerStatus.Last429At != nil {
-		st.Last429At = crawlerStatus.Last429At
+		ts := *crawlerStatus.Last429At
+		st.Last429At = &ts
+	} else if snap.dbLast429 != nil {
+		ts := *snap.dbLast429
+		st.Last429At = &ts
 	} else {
-		st.Last429At = dbLast429
+		st.Last429At = nil
 	}
-	st.Total429Count = max(crawlerStatus.Total429Count, dbTotal429)
-	return st, nil
+	st.Total429Count = max(crawlerStatus.Total429Count, snap.dbTotal429)
+	return st
+}
+
+func (s *Service) GetCatalogStats(ctx context.Context, crawlerStatus models.CrawlerStatus, embedderStatus models.EmbedderStatus) (models.CatalogStats, error) {
+	now := s.now()
+	s.statsMu.RLock()
+	if !s.statsExpires.IsZero() && now.Before(s.statsExpires) {
+		snap := s.statsSnap
+		s.statsMu.RUnlock()
+		return overlayLiveCatalogStatus(snap, crawlerStatus, embedderStatus), nil
+	}
+	s.statsMu.RUnlock()
+
+	if err := ctx.Err(); err != nil {
+		return models.CatalogStats{}, err
+	}
+
+	loader := s.statsLoader
+	if loader == nil {
+		loader = s.loadCatalogStatsSnapshot
+	}
+
+	resCh := s.statsGroup.DoChan("catalog_stats", func() (any, error) {
+		// Re-check cache in case a previous flight just populated it.
+		s.statsMu.RLock()
+		if !s.statsExpires.IsZero() && s.now().Before(s.statsExpires) {
+			snap := s.statsSnap
+			s.statsMu.RUnlock()
+			return snap, nil
+		}
+		s.statsMu.RUnlock()
+
+		loadCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultCatalogStatsTimeout)
+		defer cancel()
+		snap, err := loader(loadCtx)
+		if err != nil {
+			return catalogStatsSnapshot{}, err
+		}
+		s.statsMu.Lock()
+		s.statsSnap = snap
+		s.statsExpires = s.now().Add(s.getStatsTTL())
+		s.statsMu.Unlock()
+		return snap, nil
+	})
+
+	select {
+	case res := <-resCh:
+		if res.Err != nil {
+			return models.CatalogStats{}, res.Err
+		}
+		snap := res.Val.(catalogStatsSnapshot)
+		return overlayLiveCatalogStatus(snap, crawlerStatus, embedderStatus), nil
+	case <-ctx.Done():
+		return models.CatalogStats{}, ctx.Err()
+	}
 }
 
 type rowScanner interface {

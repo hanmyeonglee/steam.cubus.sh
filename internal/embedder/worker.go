@@ -8,9 +8,12 @@ import (
 	"log/slog"
 	"net/url"
 	"path"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 
 	"steam.cubus.sh/internal/config"
 	"steam.cubus.sh/internal/db"
@@ -173,11 +176,39 @@ func nonEmptyTrimmed(in []string) []string {
 }
 
 func trimRunes(s string, maxLen int) string {
+	if maxLen <= 0 {
+		return ""
+	}
+	if len(s) <= maxLen {
+		return s
+	}
 	r := []rune(s)
 	if len(r) <= maxLen {
 		return s
 	}
 	return string(r[:maxLen])
+}
+
+var (
+	sensitiveParamRe = regexp.MustCompile(`(?i)([?&](?:key|token|password|secret)=)[^&\s"']+`)
+	urlUserinfoRe    = regexp.MustCompile(`(://)[^/\s@]+@`)
+)
+
+// safeText redacts URL credentials/tokens, strips control characters, and truncates safely by runes.
+func safeText(s string, maxRunes int) string {
+	cleaned := sensitiveParamRe.ReplaceAllString(s, "${1}<redacted>")
+	cleaned = urlUserinfoRe.ReplaceAllString(cleaned, "${1}<redacted>@")
+	cleaned = strings.Map(func(r rune) rune {
+		if r < 32 || r == 127 {
+			return ' '
+		}
+		return r
+	}, cleaned)
+	cleaned = strings.TrimSpace(cleaned)
+	if maxRunes > 0 {
+		return trimRunes(cleaned, maxRunes)
+	}
+	return cleaned
 }
 
 func suffixFromURL(rawURL, def string) string {
@@ -194,7 +225,12 @@ func suffixFromURL(rawURL, def string) string {
 	}
 }
 
-const maxTransientMediaAttempts = 3
+const (
+	maxBackgroundTextBatch   = 16
+	maxBackgroundVisualBatch = 12 // frames per gpu-worker call
+	maxBackgroundAudioBatch  = 2  // tracks per gpu-worker call
+	maxTransientMapEntries   = 1024
+)
 
 // Worker runs background 3-channel batch embedding via cubus.sh's centralized gpu-worker.
 type Worker struct {
@@ -272,6 +308,37 @@ func (w *Worker) setActiveChannel(ch string) {
 	w.mu.Unlock()
 }
 
+func (w *Worker) setGPUHealthy() {
+	w.mu.Lock()
+	w.gpuStatus = "ok"
+	w.lastError = ""
+	w.mu.Unlock()
+}
+
+func (w *Worker) recordTransientFailure(isAudio bool, appID int64) int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	m := w.transientVisual
+	if isAudio {
+		m = w.transientAudio
+	}
+	if len(m) >= maxTransientMapEntries {
+		clear(m)
+	}
+	m[appID]++
+	return m[appID]
+}
+
+func (w *Worker) clearTransientFailure(isAudio bool, appID int64) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if isAudio {
+		delete(w.transientAudio, appID)
+	} else {
+		delete(w.transientVisual, appID)
+	}
+}
+
 func (w *Worker) Start(parentCtx context.Context) {
 	w.mu.Lock()
 	if w.running {
@@ -328,10 +395,7 @@ func (w *Worker) runLoop(ctx context.Context) {
 			if ctx.Err() != nil {
 				return
 			}
-			msg := err.Error()
-			if len(msg) > 300 {
-				msg = msg[:300]
-			}
+			msg := safeText(err.Error(), 300)
 			w.mu.Lock()
 			if errors.Is(err, gpuclient.ErrGPUWorkerUnavailable) {
 				w.gpuStatus = "gpu_worker_unavailable"
@@ -347,8 +411,7 @@ func (w *Worker) runLoop(ctx context.Context) {
 			now := w.nowFn()
 			w.mu.Lock()
 			w.lastCycleAt = &now
-			if w.gpu != nil && w.gpu.Available() {
-				w.gpuStatus = "ok"
+			if processed > 0 {
 				w.lastError = ""
 			}
 			w.mu.Unlock()
@@ -433,7 +496,11 @@ func (w *Worker) RunOnce(ctx context.Context) (int, error) {
 }
 
 func (w *Worker) processTextBatch(ctx context.Context) (int, error) {
-	rows, err := w.store.ListPendingTextTitles(ctx, w.cfg.EmbedderTextBatchSize)
+	limit := w.cfg.EmbedderTextBatchSize
+	if limit <= 0 || limit > maxBackgroundTextBatch {
+		limit = maxBackgroundTextBatch
+	}
+	rows, err := w.store.ListPendingTextTitles(ctx, limit)
 	if err != nil || len(rows) == 0 {
 		return 0, err
 	}
@@ -444,9 +511,18 @@ func (w *Worker) processTextBatch(ctx context.Context) (int, error) {
 	}
 
 	w.setActiveChannel("text")
-	vectors, err := w.gpu.EmbedText(ctx, docs, gpuclient.PriorityLow)
-	if err != nil {
-		return 0, err
+	vectors := make([][]float32, 0, len(docs))
+	for start := 0; start < len(docs); start += maxBackgroundTextBatch {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		end := min(start+maxBackgroundTextBatch, len(docs))
+		chunkVecs, err := w.gpu.EmbedText(ctx, docs[start:end], gpuclient.PriorityLow)
+		if err != nil {
+			return 0, err
+		}
+		w.setGPUHealthy()
+		vectors = append(vectors, chunkVecs...)
 	}
 
 	textModel, _, _ := w.gpu.ModelIDs()
@@ -487,8 +563,12 @@ func (w *Worker) processVisualBatch(ctx context.Context) (int, error) {
 	candidates := make([]frameCandidate, 0, len(rows)*maxFrames)
 	appIDsWithFrames := make([]int64, 0, len(rows))
 	completedAppIDs := make([]int64, 0, len(rows))
+	var lastTransientErr error
 
 	for _, row := range rows {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
 		collected := 0
 		hadTransientErr := false
 
@@ -498,6 +578,9 @@ func (w *Worker) processVisualBatch(ctx context.Context) (int, error) {
 		}
 
 		for _, rawURL := range screenshots {
+			if err := ctx.Err(); err != nil {
+				return 0, err
+			}
 			if collected >= maxFrames {
 				break
 			}
@@ -507,10 +590,14 @@ func (w *Worker) processVisualBatch(ctx context.Context) (int, error) {
 			}
 			raw, _, fetchErr := w.media.FetchBytes(ctx, safeURL, w.cfg.MediaMaxBytes)
 			if fetchErr != nil {
+				if ctx.Err() != nil {
+					return 0, ctx.Err()
+				}
 				if media.IsPermanentMediaError(fetchErr) {
 					continue
 				}
 				hadTransientErr = true
+				lastTransientErr = fetchErr
 				continue
 			}
 			prep, decErr := media.PrepareVisualImage(raw, media.MaxVisualEdgePx, media.MaxEncodedVisualBytes)
@@ -528,6 +615,9 @@ func (w *Worker) processVisualBatch(ctx context.Context) (int, error) {
 		}
 
 		for _, rawGIF := range row.InlineGIFs {
+			if err := ctx.Err(); err != nil {
+				return 0, err
+			}
 			if collected >= maxFrames {
 				break
 			}
@@ -537,14 +627,25 @@ func (w *Worker) processVisualBatch(ctx context.Context) (int, error) {
 			}
 			raw, _, fetchErr := w.media.FetchBytes(ctx, safeURL, w.cfg.MediaMaxBytes)
 			if fetchErr != nil {
+				if ctx.Err() != nil {
+					return 0, ctx.Err()
+				}
 				if media.IsPermanentMediaError(fetchErr) {
 					continue
 				}
 				hadTransientErr = true
+				lastTransientErr = fetchErr
 				continue
 			}
 			frames, extErr := w.keyframesFn(ctx, raw, suffixFromURL(safeURL, ".gif"), min(2, maxFrames-collected), media.FFmpegTimeout)
 			if extErr != nil {
+				if ctx.Err() != nil {
+					return 0, ctx.Err()
+				}
+				if !media.IsPermanentMediaError(extErr) {
+					hadTransientErr = true
+					lastTransientErr = extErr
+				}
 				continue
 			}
 			for idx, fb := range frames {
@@ -559,15 +660,30 @@ func (w *Worker) processVisualBatch(ctx context.Context) (int, error) {
 			}
 		}
 
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
 		if microURL := media.NormalizeSteamMediaURL(row.MicrotrailerURL); microURL != "" && collected < maxFrames {
 			raw, _, fetchErr := w.media.FetchBytes(ctx, microURL, w.cfg.MediaMaxBytes)
 			if fetchErr != nil {
+				if ctx.Err() != nil {
+					return 0, ctx.Err()
+				}
 				if !media.IsPermanentMediaError(fetchErr) {
 					hadTransientErr = true
+					lastTransientErr = fetchErr
 				}
 			} else {
 				frames, extErr := w.keyframesFn(ctx, raw, suffixFromURL(microURL, ".mp4"), min(3, maxFrames-collected), media.FFmpegTimeout)
-				if extErr == nil {
+				if extErr != nil {
+					if ctx.Err() != nil {
+						return 0, ctx.Err()
+					}
+					if !media.IsPermanentMediaError(extErr) {
+						hadTransientErr = true
+						lastTransientErr = extErr
+					}
+				} else {
 					for idx, fb := range frames {
 						candidates = append(candidates, frameCandidate{
 							appID:      row.AppID,
@@ -583,22 +699,23 @@ func (w *Worker) processVisualBatch(ctx context.Context) (int, error) {
 		}
 
 		if collected > 0 {
-			delete(w.transientVisual, row.AppID)
+			w.clearTransientFailure(false, row.AppID)
 			appIDsWithFrames = append(appIDsWithFrames, row.AppID)
 			completedAppIDs = append(completedAppIDs, row.AppID)
 		} else if !hadTransientErr {
-			delete(w.transientVisual, row.AppID)
+			w.clearTransientFailure(false, row.AppID)
 			completedAppIDs = append(completedAppIDs, row.AppID)
 		} else {
-			w.transientVisual[row.AppID]++
-			if w.transientVisual[row.AppID] >= maxTransientMediaAttempts {
-				delete(w.transientVisual, row.AppID)
-				completedAppIDs = append(completedAppIDs, row.AppID)
-			}
+			// Never mark visual_embedded_at = NOW() on transient media/ffmpeg errors.
+			attempts := w.recordTransientFailure(false, row.AppID)
+			slog.Warn("deferring visual embedding after transient media error", "appid", row.AppID, "attempts", attempts, "err", safeText(lastTransientErr.Error(), 200))
 		}
 	}
 
 	if len(completedAppIDs) == 0 {
+		if lastTransientErr != nil {
+			return 0, lastTransientErr
+		}
 		return 0, nil
 	}
 
@@ -608,9 +725,18 @@ func (w *Worker) processVisualBatch(ctx context.Context) (int, error) {
 		for i, c := range candidates {
 			imgs[i] = c.jpegBytes
 		}
-		vectors, err := w.gpu.EmbedImages(ctx, imgs, gpuclient.PriorityLow)
-		if err != nil {
-			return 0, err
+		vectors := make([][]float32, 0, len(imgs))
+		for start := 0; start < len(imgs); start += maxBackgroundVisualBatch {
+			if err := ctx.Err(); err != nil {
+				return 0, err
+			}
+			end := min(start+maxBackgroundVisualBatch, len(imgs))
+			chunkVecs, err := w.gpu.EmbedImages(ctx, imgs[start:end], gpuclient.PriorityLow)
+			if err != nil {
+				return 0, err
+			}
+			w.setGPUHealthy()
+			vectors = append(vectors, chunkVecs...)
 		}
 		_, visualModel, _ := w.gpu.ModelIDs()
 		records = make([]VisualVectorRecord, 0, len(candidates))
@@ -643,7 +769,11 @@ type audioCandidate struct {
 }
 
 func (w *Worker) processAudioBatch(ctx context.Context) (int, error) {
-	rows, err := w.store.ListPendingAudioTitles(ctx, w.cfg.EmbedderAudioBatchSize)
+	limit := w.cfg.EmbedderAudioBatchSize
+	if limit <= 0 || limit > maxBackgroundAudioBatch {
+		limit = maxBackgroundAudioBatch
+	}
+	rows, err := w.store.ListPendingAudioTitles(ctx, limit)
 	if err != nil || len(rows) == 0 {
 		return 0, err
 	}
@@ -651,8 +781,12 @@ func (w *Worker) processAudioBatch(ctx context.Context) (int, error) {
 	w.setActiveChannel("audio")
 	candidates := make([]audioCandidate, 0, len(rows))
 	completedAppIDs := make([]int64, 0, len(rows))
+	var lastTransientErr error
 
 	for _, row := range rows {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
 		sources := []string{
 			media.NormalizeSteamMediaURL(row.TrailerHLSURL),
 			media.NormalizeSteamMediaURL(row.MicrotrailerURL),
@@ -662,6 +796,9 @@ func (w *Worker) processAudioBatch(ctx context.Context) (int, error) {
 		hadTransientErr := false
 
 		for _, cand := range sources {
+			if err := ctx.Err(); err != nil {
+				return 0, err
+			}
 			if cand == "" {
 				continue
 			}
@@ -677,14 +814,25 @@ func (w *Worker) processAudioBatch(ctx context.Context) (int, error) {
 				suffix = suffixFromURL(cand, ".mp4")
 			}
 			if fetchErr != nil {
+				if ctx.Err() != nil {
+					return 0, ctx.Err()
+				}
 				if media.IsPermanentMediaError(fetchErr) {
 					continue
 				}
 				hadTransientErr = true
+				lastTransientErr = fetchErr
 				continue
 			}
 			extracted, extErr := w.audioFn(ctx, raw, suffix, gpuclient.CLAPSampleRate, w.cfg.AudioMaxDurationSeconds, media.FFmpegTimeout)
 			if extErr != nil {
+				if ctx.Err() != nil {
+					return 0, ctx.Err()
+				}
+				if !media.IsPermanentMediaError(extErr) {
+					hadTransientErr = true
+					lastTransientErr = extErr
+				}
 				continue
 			}
 			pcm = extracted
@@ -693,22 +841,23 @@ func (w *Worker) processAudioBatch(ctx context.Context) (int, error) {
 		}
 
 		if len(pcm) > 0 {
-			delete(w.transientAudio, row.AppID)
+			w.clearTransientFailure(true, row.AppID)
 			candidates = append(candidates, audioCandidate{appID: row.AppID, sourceURL: usedURL, pcmBytes: pcm})
 			completedAppIDs = append(completedAppIDs, row.AppID)
 		} else if !hadTransientErr {
-			delete(w.transientAudio, row.AppID)
+			w.clearTransientFailure(true, row.AppID)
 			completedAppIDs = append(completedAppIDs, row.AppID)
 		} else {
-			w.transientAudio[row.AppID]++
-			if w.transientAudio[row.AppID] >= maxTransientMediaAttempts {
-				delete(w.transientAudio, row.AppID)
-				completedAppIDs = append(completedAppIDs, row.AppID)
-			}
+			// Never mark audio_embedded_at = NOW() on transient media/ffmpeg errors.
+			attempts := w.recordTransientFailure(true, row.AppID)
+			slog.Warn("deferring audio embedding after transient media error", "appid", row.AppID, "attempts", attempts, "err", safeText(lastTransientErr.Error(), 200))
 		}
 	}
 
 	if len(completedAppIDs) == 0 {
+		if lastTransientErr != nil {
+			return 0, lastTransientErr
+		}
 		return 0, nil
 	}
 
@@ -718,9 +867,18 @@ func (w *Worker) processAudioBatch(ctx context.Context) (int, error) {
 		for i, c := range candidates {
 			waveforms[i] = c.pcmBytes
 		}
-		vectors, err := w.gpu.EmbedAudio(ctx, waveforms, gpuclient.CLAPSampleRate, gpuclient.PriorityLow)
-		if err != nil {
-			return 0, err
+		vectors := make([][]float32, 0, len(waveforms))
+		for start := 0; start < len(waveforms); start += maxBackgroundAudioBatch {
+			if err := ctx.Err(); err != nil {
+				return 0, err
+			}
+			end := min(start+maxBackgroundAudioBatch, len(waveforms))
+			chunkVecs, err := w.gpu.EmbedAudio(ctx, waveforms[start:end], gpuclient.CLAPSampleRate, gpuclient.PriorityLow)
+			if err != nil {
+				return 0, err
+			}
+			w.setGPUHealthy()
+			vectors = append(vectors, chunkVecs...)
 		}
 		_, _, audioModel := w.gpu.ModelIDs()
 		records = make([]AudioVectorRecord, 0, len(candidates))
@@ -801,22 +959,28 @@ func (s *PGStore) ListPendingTextTitles(ctx context.Context, limit int) ([]TextT
 		 ORDER BY tt.weight DESC`,
 		appIDs,
 	)
-	if err == nil {
-		for tagRows.Next() {
-			var aid int64
-			var en, ko string
-			if err := tagRows.Scan(&aid, &en, &ko); err == nil {
-				if idx, ok := idxByApp[aid]; ok {
-					if en != "" {
-						result[idx].TagNames = append(result[idx].TagNames, en)
-					}
-					if ko != "" {
-						result[idx].TagNames = append(result[idx].TagNames, ko)
-					}
-				}
+	if err != nil {
+		return nil, fmt.Errorf("list pending text tags: %w", err)
+	}
+	for tagRows.Next() {
+		var aid int64
+		var en, ko string
+		if err := tagRows.Scan(&aid, &en, &ko); err != nil {
+			tagRows.Close()
+			return nil, fmt.Errorf("scan pending text tag: %w", err)
+		}
+		if idx, ok := idxByApp[aid]; ok {
+			if en != "" {
+				result[idx].TagNames = append(result[idx].TagNames, en)
+			}
+			if ko != "" {
+				result[idx].TagNames = append(result[idx].TagNames, ko)
 			}
 		}
-		tagRows.Close()
+	}
+	tagRows.Close()
+	if err := tagRows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate pending text tags: %w", err)
 	}
 
 	revRows, err := s.db.Pool().Query(ctx,
@@ -830,37 +994,55 @@ func (s *PGStore) ListPendingTextTitles(ctx context.Context, limit int) ([]TextT
 		 WHERE rn <= 6`,
 		appIDs,
 	)
-	if err == nil {
-		for revRows.Next() {
-			var aid int64
-			var txt string
-			if err := revRows.Scan(&aid, &txt); err == nil {
-				if idx, ok := idxByApp[aid]; ok {
-					result[idx].ReviewSnippets = append(result[idx].ReviewSnippets, txt)
-				}
-			}
+	if err != nil {
+		return nil, fmt.Errorf("list pending text reviews: %w", err)
+	}
+	for revRows.Next() {
+		var aid int64
+		var txt string
+		if err := revRows.Scan(&aid, &txt); err != nil {
+			revRows.Close()
+			return nil, fmt.Errorf("scan pending text review: %w", err)
 		}
-		revRows.Close()
+		if idx, ok := idxByApp[aid]; ok {
+			result[idx].ReviewSnippets = append(result[idx].ReviewSnippets, txt)
+		}
+	}
+	revRows.Close()
+	if err := revRows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate pending text reviews: %w", err)
 	}
 
 	achRows, err := s.db.Pool().Query(ctx,
 		`SELECT appid, display_name FROM achievements WHERE appid = ANY($1)`,
 		appIDs,
 	)
-	if err == nil {
-		for achRows.Next() {
-			var aid int64
-			var name string
-			if err := achRows.Scan(&aid, &name); err == nil {
-				if idx, ok := idxByApp[aid]; ok && name != "" {
-					result[idx].AchievementNames = append(result[idx].AchievementNames, name)
-				}
-			}
+	if err != nil {
+		return nil, fmt.Errorf("list pending text achievements: %w", err)
+	}
+	for achRows.Next() {
+		var aid int64
+		var name string
+		if err := achRows.Scan(&aid, &name); err != nil {
+			achRows.Close()
+			return nil, fmt.Errorf("scan pending text achievement: %w", err)
 		}
-		achRows.Close()
+		if idx, ok := idxByApp[aid]; ok && name != "" {
+			result[idx].AchievementNames = append(result[idx].AchievementNames, name)
+		}
+	}
+	achRows.Close()
+	if err := achRows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate pending text achievements: %w", err)
 	}
 
 	return result, nil
+}
+
+func rollbackWithTimeout(ctx context.Context, tx pgx.Tx) {
+	rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
+	_ = tx.Rollback(rbCtx)
 }
 
 func (s *PGStore) SaveTextEmbeddings(ctx context.Context, records []TextVectorRecord) error {
@@ -868,7 +1050,7 @@ func (s *PGStore) SaveTextEmbeddings(ctx context.Context, records []TextVectorRe
 	if err != nil {
 		return err
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
+	defer rollbackWithTimeout(ctx, tx)
 
 	for _, rec := range records {
 		if _, err := tx.Exec(ctx,
@@ -924,7 +1106,7 @@ func (s *PGStore) SaveVisualEmbeddings(ctx context.Context, appIDsWithFrames []i
 	if err != nil {
 		return err
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
+	defer rollbackWithTimeout(ctx, tx)
 
 	for _, aid := range appIDsWithFrames {
 		if _, err := tx.Exec(ctx, "DELETE FROM title_embeddings_visual WHERE appid = $1", aid); err != nil {
@@ -984,7 +1166,7 @@ func (s *PGStore) SaveAudioEmbeddings(ctx context.Context, completedAppIDs []int
 	if err != nil {
 		return err
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
+	defer rollbackWithTimeout(ctx, tx)
 
 	for _, rec := range records {
 		if _, err := tx.Exec(ctx,

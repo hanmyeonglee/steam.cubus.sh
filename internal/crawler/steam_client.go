@@ -18,13 +18,16 @@ import (
 )
 
 const (
-	DefaultSteamAPIBase   = "https://api.steampowered.com"
-	DefaultSteamStoreBase = "https://store.steampowered.com"
-	maxSteamResponseBytes = 32 << 20 // 32 MiB (GetAppList 50k page)
+	DefaultSteamAPIBase          = "https://api.steampowered.com"
+	DefaultSteamStoreBase        = "https://store.steampowered.com"
+	defaultMaxSteamResponseBytes = 4 << 20  // 4 MiB default
+	appListMaxSteamResponseBytes = 32 << 20 // 32 MiB (GetAppList 50k page)
+	maxSteamErrorBodyBytes       = 64 << 10 // 64 KiB drain cap on non-200
 )
 
 var (
 	ErrSteamAPI       = errors.New("steam API error")
+	ErrSteamTransient = errors.New("steam transient error")
 	ErrSteamRateLimit = errors.New("steam rate limited")
 	keyParamRe        = regexp.MustCompile(`(?i)([?&]key=)[^&\s"']+`)
 )
@@ -51,7 +54,8 @@ type SteamClient struct {
 	httpClient        *http.Client
 	StorefrontLimiter *TokenBucketLimiter
 	APILimiter        *TokenBucketLimiter
-	Backoff           *BackoffTracker
+	StorefrontBackoff *BackoffTracker
+	APIBackoff        *BackoffTracker
 	sleepFn           func(context.Context, time.Duration) error
 	on429             On429Func
 }
@@ -99,7 +103,19 @@ func WithSteamLimiters(storefront, api *TokenBucketLimiter, backoff *BackoffTrac
 			sc.APILimiter = api
 		}
 		if backoff != nil {
-			sc.Backoff = backoff
+			sc.StorefrontBackoff = backoff
+			sc.APIBackoff = NewBackoffTracker(backoff.baseDelay, backoff.maxDelay, backoff.jitterFn)
+		}
+	}
+}
+
+func WithSteamBackoffs(storefront, api *BackoffTracker) SteamClientOption {
+	return func(sc *SteamClient) {
+		if storefront != nil {
+			sc.StorefrontBackoff = storefront
+		}
+		if api != nil {
+			sc.APIBackoff = api
 		}
 	}
 }
@@ -114,7 +130,8 @@ func NewSteamClient(cfg config.Config, on429 On429Func, opts ...SteamClientOptio
 		maxRetries:        4,
 		StorefrontLimiter: NewTokenBucketLimiter(cfg.SteamDefaultDelayMS, nil, nil),
 		APILimiter:        NewTokenBucketLimiter(cfg.SteamAPIDelayMS, nil, nil),
-		Backoff:           NewBackoffTracker(2*time.Second, cfg.SteamMaxBackoff, nil),
+		StorefrontBackoff: NewBackoffTracker(2*time.Second, cfg.SteamMaxBackoff, nil),
+		APIBackoff:        NewBackoffTracker(2*time.Second, cfg.SteamMaxBackoff, nil),
 		sleepFn:           sleepContext,
 		on429:             on429,
 	}
@@ -154,10 +171,39 @@ func (c *SteamClient) safeText(s string) string {
 	return RedactAPIKey(s, c.apiKey)
 }
 
+// Snapshot429 returns the latest 429 timestamp and combined 429 count across Storefront and API trackers.
+func (c *SteamClient) Snapshot429() (*time.Time, int) {
+	sfTS, sfCount := c.StorefrontBackoff.Snapshot()
+	apiTS, apiCount := c.APIBackoff.Snapshot()
+	var latest *time.Time
+	switch {
+	case sfTS != nil && apiTS != nil:
+		if apiTS.After(*sfTS) {
+			latest = apiTS
+		} else {
+			latest = sfTS
+		}
+	case sfTS != nil:
+		latest = sfTS
+	case apiTS != nil:
+		latest = apiTS
+	}
+	return latest, sfCount + apiCount
+}
+
 func (c *SteamClient) requestJSON(ctx context.Context, rawURL string, params url.Values, bucket string) (map[string]any, error) {
+	return c.requestJSONWithLimit(ctx, rawURL, params, bucket, defaultMaxSteamResponseBytes)
+}
+
+func (c *SteamClient) requestJSONWithLimit(ctx context.Context, rawURL string, params url.Values, bucket string, maxBytes int64) (map[string]any, error) {
 	limiter := c.StorefrontLimiter
+	backoff := c.StorefrontBackoff
 	if bucket == "api" {
 		limiter = c.APILimiter
+		backoff = c.APIBackoff
+	}
+	if maxBytes <= 0 {
+		maxBytes = defaultMaxSteamResponseBytes
 	}
 
 	u, err := url.Parse(rawURL)
@@ -190,9 +236,9 @@ func (c *SteamClient) requestJSON(ctx context.Context, rawURL string, params url
 			}
 			lastErr = c.safeText(err.Error())
 			if attempt == c.maxRetries-1 {
-				return nil, fmt.Errorf("%w: request failed after %d attempts (%s): %s", ErrSteamAPI, c.maxRetries, safeURL, lastErr)
+				return nil, fmt.Errorf("%w: %w: request failed after %d attempts (%s): %s", ErrSteamAPI, ErrSteamTransient, c.maxRetries, safeURL, lastErr)
 			}
-			delay := c.Backoff.ComputeDelay(attempt, "")
+			delay := backoff.ComputeDelay(attempt, "")
 			if err := c.sleepFn(ctx, delay); err != nil {
 				return nil, err
 			}
@@ -201,17 +247,20 @@ func (c *SteamClient) requestJSON(ctx context.Context, rawURL string, params url
 
 		status := resp.StatusCode
 		retryAfter := resp.Header.Get("Retry-After")
-		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxSteamResponseBytes+1))
-		resp.Body.Close()
 
 		if status == http.StatusOK {
+			body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+			resp.Body.Close()
 			if readErr != nil {
-				return nil, fmt.Errorf("%w: failed reading response (%s): %s", ErrSteamAPI, safeURL, c.safeText(readErr.Error()))
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				return nil, fmt.Errorf("%w: %w: failed reading response (%s): %s", ErrSteamAPI, ErrSteamTransient, safeURL, c.safeText(readErr.Error()))
 			}
-			if len(body) > maxSteamResponseBytes {
+			if int64(len(body)) > maxBytes {
 				return nil, fmt.Errorf("%w: response exceeded max size (%s)", ErrSteamAPI, safeURL)
 			}
-			c.Backoff.RecordSuccess()
+			backoff.RecordSuccess()
 			var data map[string]any
 			if err := json.Unmarshal(body, &data); err != nil {
 				return nil, fmt.Errorf("%w: invalid JSON (%s)", ErrSteamAPI, safeURL)
@@ -222,8 +271,12 @@ func (c *SteamClient) requestJSON(ctx context.Context, rawURL string, params url
 			return data, nil
 		}
 
+		// Drain bounded non-200 bodies so keep-alive connections can be reused without unbounded reads.
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxSteamErrorBodyBytes))
+		resp.Body.Close()
+
 		if status == http.StatusTooManyRequests {
-			delay, occurredAt := c.Backoff.Record429(retryAfter)
+			delay, occurredAt := backoff.Record429(retryAfter)
 			limiter.PushCooldown(delay)
 			if c.on429 != nil {
 				if cbErr := c.on429(ctx, occurredAt); cbErr != nil {
@@ -239,10 +292,10 @@ func (c *SteamClient) requestJSON(ctx context.Context, rawURL string, params url
 		}
 
 		if status >= 500 {
-			delay := c.Backoff.ComputeDelay(attempt, retryAfter)
+			delay := backoff.ComputeDelay(attempt, retryAfter)
 			slog.Warn("steam HTTP 5xx", "status", status, "url", safeURL, "attempt", attempt+1, "backoff_s", delay.Seconds())
 			if attempt == c.maxRetries-1 {
-				return nil, fmt.Errorf("%w: HTTP %d on %s", ErrSteamAPI, status, safeURL)
+				return nil, fmt.Errorf("%w: %w: HTTP %d on %s", ErrSteamAPI, ErrSteamTransient, status, safeURL)
 			}
 			if err := c.sleepFn(ctx, delay); err != nil {
 				return nil, err
@@ -253,7 +306,7 @@ func (c *SteamClient) requestJSON(ctx context.Context, rawURL string, params url
 		return nil, fmt.Errorf("%w: HTTP %d on %s", ErrSteamAPI, status, safeURL)
 	}
 
-	return nil, fmt.Errorf("%w: exhausted retries on %s (%s)", ErrSteamAPI, safeURL, lastErr)
+	return nil, fmt.Errorf("%w: %w: exhausted retries on %s (%s)", ErrSteamAPI, ErrSteamTransient, safeURL, lastErr)
 }
 
 // 1. IStoreService/GetAppList/v1
@@ -281,7 +334,7 @@ func (c *SteamClient) GetAppList(ctx context.Context, ifModifiedSince *int64, la
 		params.Set("if_modified_since", strconv.FormatInt(*ifModifiedSince, 10))
 	}
 
-	payload, err := c.requestJSON(ctx, c.apiBase+"/IStoreService/GetAppList/v1/", params, "api")
+	payload, err := c.requestJSONWithLimit(ctx, c.apiBase+"/IStoreService/GetAppList/v1/", params, "api", appListMaxSteamResponseBytes)
 	if err != nil {
 		return nil, false, 0, err
 	}

@@ -4,10 +4,19 @@ import (
 	"container/list"
 	"context"
 	"errors"
+	"strings"
 	"sync"
+	"time"
+
+	"github.com/pgvector/pgvector-go"
+	"golang.org/x/text/unicode/norm"
 )
 
-const defaultVectorCacheCapacity = 4096
+const (
+	defaultVectorCacheCapacity  = 4096
+	defaultVectorCacheTTL       = 2 * time.Hour
+	defaultVectorComputeTimeout = 10 * time.Second
+)
 
 var errSingleflightPanicked = errors.New("vector cache compute panicked")
 
@@ -18,25 +27,38 @@ type vectorCacheKey struct {
 }
 
 type vectorCacheEntry struct {
-	key vectorCacheKey
-	val string
+	key       vectorCacheKey
+	val       pgvector.HalfVector
+	expiresAt time.Time
 }
 
 type inflightEmbed struct {
-	done         chan struct{}
-	val          string
-	err          error
-	leaderCtxErr error
+	done chan struct{}
+	val  pgvector.HalfVector
+	err  error
 }
 
-// vectorCache is a concurrency-safe bounded LRU cache with singleflight deduplication
-// for formatted pgvector halfvec query literals.
+// normalizeVectorCacheQuery applies Unicode NFC normalization and collapses whitespace runs.
+func normalizeVectorCacheQuery(q string) string {
+	return strings.Join(strings.Fields(norm.NFC.String(q)), " ")
+}
+
+func normalizeVectorCacheKey(key vectorCacheKey) vectorCacheKey {
+	key.query = normalizeVectorCacheQuery(key.query)
+	return key
+}
+
+// vectorCache is a concurrency-safe bounded LRU+TTL cache with singleflight deduplication
+// for binary pgvector.HalfVector query embeddings.
 type vectorCache struct {
-	mu       sync.Mutex
-	capacity int
-	items    map[vectorCacheKey]*list.Element
-	order    *list.List // front = MRU, back = LRU
-	inflight map[vectorCacheKey]*inflightEmbed
+	mu             sync.Mutex
+	capacity       int
+	ttl            time.Duration
+	computeTimeout time.Duration
+	nowFn          func() time.Time
+	items          map[vectorCacheKey]*list.Element
+	order          *list.List // front = MRU, back = LRU
+	inflight       map[vectorCacheKey]*inflightEmbed
 }
 
 func newVectorCache(capacity int) *vectorCache {
@@ -44,33 +66,56 @@ func newVectorCache(capacity int) *vectorCache {
 		capacity = defaultVectorCacheCapacity
 	}
 	return &vectorCache{
-		capacity: capacity,
-		items:    make(map[vectorCacheKey]*list.Element, min(capacity, 256)),
-		order:    list.New(),
-		inflight: make(map[vectorCacheKey]*inflightEmbed),
+		capacity:       capacity,
+		ttl:            defaultVectorCacheTTL,
+		computeTimeout: defaultVectorComputeTimeout,
+		nowFn:          time.Now,
+		items:          make(map[vectorCacheKey]*list.Element, min(capacity, 256)),
+		order:          list.New(),
+		inflight:       make(map[vectorCacheKey]*inflightEmbed),
 	}
 }
 
-func (c *vectorCache) get(key vectorCacheKey) (string, bool) {
+func (c *vectorCache) now() time.Time {
+	if c.nowFn != nil {
+		return c.nowFn()
+	}
+	return time.Now()
+}
+
+func (c *vectorCache) get(key vectorCacheKey) (pgvector.HalfVector, bool) {
+	key = normalizeVectorCacheKey(key)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if elem, ok := c.items[key]; ok {
+		entry := elem.Value.(*vectorCacheEntry)
+		if !entry.expiresAt.IsZero() && !c.now().Before(entry.expiresAt) {
+			c.order.Remove(elem)
+			delete(c.items, key)
+			return pgvector.HalfVector{}, false
+		}
 		c.order.MoveToFront(elem)
-		return elem.Value.(*vectorCacheEntry).val, true
+		return entry.val, true
 	}
-	return "", false
+	return pgvector.HalfVector{}, false
 }
 
-func (c *vectorCache) putLocked(key vectorCacheKey, val string) {
-	if val == "" {
+func (c *vectorCache) putLocked(key vectorCacheKey, val pgvector.HalfVector) {
+	if len(val.Slice()) == 0 {
 		return
 	}
+	var expiresAt time.Time
+	if c.ttl > 0 {
+		expiresAt = c.now().Add(c.ttl)
+	}
 	if elem, ok := c.items[key]; ok {
-		elem.Value.(*vectorCacheEntry).val = val
+		entry := elem.Value.(*vectorCacheEntry)
+		entry.val = val
+		entry.expiresAt = expiresAt
 		c.order.MoveToFront(elem)
 		return
 	}
-	elem := c.order.PushFront(&vectorCacheEntry{key: key, val: val})
+	elem := c.order.PushFront(&vectorCacheEntry{key: key, val: val, expiresAt: expiresAt})
 	c.items[key] = elem
 	for len(c.items) > c.capacity {
 		oldest := c.order.Back()
@@ -82,67 +127,92 @@ func (c *vectorCache) putLocked(key vectorCacheKey, val string) {
 	}
 }
 
-func (c *vectorCache) put(key vectorCacheKey, val string) {
+func (c *vectorCache) put(key vectorCacheKey, val pgvector.HalfVector) {
+	key = normalizeVectorCacheKey(key)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.putLocked(key, val)
 }
 
-// getOrCompute returns a cached halfvec literal or deduplicates concurrent callers for the same key.
-func (c *vectorCache) getOrCompute(ctx context.Context, key vectorCacheKey, compute func(context.Context) (string, error)) (string, error) {
-	for {
-		c.mu.Lock()
-		if elem, ok := c.items[key]; ok {
+// getOrCompute returns a cached HalfVector or deduplicates concurrent callers for the same normalized key.
+// Compute runs with a detached bounded timeout so leader cancellation never aborts shared GPU inference.
+func (c *vectorCache) getOrCompute(
+	ctx context.Context,
+	key vectorCacheKey,
+	compute func(context.Context) (pgvector.HalfVector, error),
+) (pgvector.HalfVector, error) {
+	key = normalizeVectorCacheKey(key)
+
+	c.mu.Lock()
+	if elem, ok := c.items[key]; ok {
+		entry := elem.Value.(*vectorCacheEntry)
+		if !entry.expiresAt.IsZero() && !c.now().Before(entry.expiresAt) {
+			c.order.Remove(elem)
+			delete(c.items, key)
+		} else {
 			c.order.MoveToFront(elem)
-			val := elem.Value.(*vectorCacheEntry).val
+			val := entry.val
 			c.mu.Unlock()
 			return val, nil
 		}
-		if call, ok := c.inflight[key]; ok {
-			c.mu.Unlock()
-			select {
-			case <-call.done:
-				// If the leader failed due to its own context cancellation/deadline, retry cleanly.
-				if call.err != nil && call.leaderCtxErr != nil && ctx.Err() == nil {
-					continue
-				}
-				return call.val, call.err
-			case <-ctx.Done():
-				return "", ctx.Err()
-			}
-		}
-		call := &inflightEmbed{done: make(chan struct{})}
-		c.inflight[key] = call
+	}
+	if call, ok := c.inflight[key]; ok {
 		c.mu.Unlock()
+		select {
+		case <-call.done:
+			return call.val, call.err
+		case <-ctx.Done():
+			return pgvector.HalfVector{}, ctx.Err()
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		c.mu.Unlock()
+		return pgvector.HalfVector{}, err
+	}
 
+	call := &inflightEmbed{done: make(chan struct{})}
+	c.inflight[key] = call
+	c.mu.Unlock()
+
+	timeout := c.computeTimeout
+	if timeout <= 0 {
+		timeout = defaultVectorComputeTimeout
+	}
+	computeCtx, cancelCompute := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+
+	go func() {
+		defer cancelCompute()
 		var (
-			val          string
-			err          error
-			leaderCtxErr error
-			completed    bool
+			val       pgvector.HalfVector
+			err       error
+			completed bool
 		)
-		func() {
-			defer func() {
-				c.mu.Lock()
-				if completed {
-					if err == nil && val != "" {
-						c.putLocked(key, val)
-					}
-					call.val = val
-					call.err = err
-					call.leaderCtxErr = leaderCtxErr
-				} else {
-					call.err = errSingleflightPanicked
+		defer func() {
+			if r := recover(); r != nil {
+				completed = false
+			}
+			c.mu.Lock()
+			if completed {
+				if err == nil && len(val.Slice()) > 0 {
+					c.putLocked(key, val)
 				}
-				delete(c.inflight, key)
-				close(call.done)
-				c.mu.Unlock()
-			}()
-			val, err = compute(ctx)
-			leaderCtxErr = ctx.Err()
-			completed = true
+				call.val = val
+				call.err = err
+			} else {
+				call.err = errSingleflightPanicked
+			}
+			delete(c.inflight, key)
+			close(call.done)
+			c.mu.Unlock()
 		}()
+		val, err = compute(computeCtx)
+		completed = true
+	}()
 
-		return val, err
+	select {
+	case <-call.done:
+		return call.val, call.err
+	case <-ctx.Done():
+		return pgvector.HalfVector{}, ctx.Err()
 	}
 }

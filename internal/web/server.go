@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"path"
 	"strconv"
 	"strings"
 	"sync"
@@ -78,7 +79,7 @@ func parseIP(raw string) (netip.Addr, bool) {
 	return addr.Unmap(), true
 }
 
-// ExtractClientIP resolves real client IP while defeating proxy-header and leftmost XFF spoofing.
+// ExtractClientIP resolves real client IP from X-Real-IP only when the TCP peer is a trusted proxy.
 func ExtractClientIP(r *http.Request, trustProxyHeaders bool) string {
 	peerIP, ok := parseIP(r.RemoteAddr)
 	if trustProxyHeaders && ok && isTrustedProxyIP(peerIP) {
@@ -88,21 +89,23 @@ func ExtractClientIP(r *http.Request, trustProxyHeaders bool) string {
 				return addr.String()
 			}
 		}
-		xffs := r.Header.Values("X-Forwarded-For")
-		if len(xffs) > 0 {
-			combined := strings.Join(xffs, ",")
-			parts := strings.Split(combined, ",")
-			for i := len(parts) - 1; i >= 0; i-- {
-				if addr, ok := parseIP(parts[i]); ok {
-					return addr.String()
-				}
-			}
-		}
 	}
 	if ok {
 		return peerIP.String()
 	}
 	return "unknown"
+}
+
+// normalizeRateLimitKey buckets IPv4 by /32 and IPv6 by /64 to prevent IPv6 rotation bypasses.
+func normalizeRateLimitKey(key string) string {
+	if addr, err := netip.ParseAddr(key); err == nil {
+		u := addr.Unmap()
+		if u.Is6() {
+			return netip.PrefixFrom(u, 64).Masked().String()
+		}
+		return u.String()
+	}
+	return key
 }
 
 type bucketEntry struct {
@@ -181,6 +184,7 @@ func (l *BoundedIPRateLimiter) evictIfFull(now time.Time) {
 
 // Allow checks and consumes 1 token for key, returning (allowed, retryAfterSeconds).
 func (l *BoundedIPRateLimiter) Allow(key string) (bool, int) {
+	key = normalizeRateLimitKey(key)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
@@ -279,12 +283,23 @@ type Deps struct {
 	TrustProxyHeaders bool
 }
 
+type probeSnapshot struct {
+	dbOK  bool
+	gpuOK bool
+	stats *models.CatalogStats
+}
+
+type probeCall struct {
+	done chan struct{}
+	res  probeSnapshot
+}
+
 type cachedHealth struct {
-	mu      sync.Mutex
-	expires time.Time
-	dbOK    bool
-	gpuOK   bool
-	stats   *models.CatalogStats
+	mu       sync.Mutex
+	expires  time.Time
+	hasCache bool
+	cached   probeSnapshot
+	inflight *probeCall
 }
 
 // NewHandler constructs the public HTTP handler with the intro/health portal,
@@ -342,7 +357,19 @@ func NewHandler(deps Deps) http.Handler {
 		_, _ = w.Write(indexHTML)
 	})
 	mux.HandleFunc("GET /static/", func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Query().Get("v") != "" {
+		rel := strings.TrimPrefix(r.URL.Path, "/static/")
+		if rel == "" || strings.HasSuffix(rel, "/") || strings.Contains(rel, "..") || path.Base(rel) == "index.html" {
+			http.NotFound(w, r)
+			return
+		}
+		info, err := fs.Stat(subStatic, rel)
+		if err != nil || info.IsDir() {
+			http.NotFound(w, r)
+			return
+		}
+		v := r.URL.Query().Get("v")
+		if (rel == "styles.css" && cssVer != "0" && v == cssVer) ||
+			(rel == "app.js" && jsVer != "0" && v == jsVer) {
 			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 		} else {
 			w.Header().Set("Cache-Control", "no-cache")
@@ -385,7 +412,9 @@ func NewHandler(deps Deps) http.Handler {
 			}
 		}
 		w.Header().Set("Cache-Control", "no-store")
-		if deps.DB != nil && deps.DB.Ping(r.Context()) {
+		pingCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+		if deps.DB != nil && deps.DB.Ping(pingCtx) {
 			writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 			return
 		}
@@ -393,21 +422,50 @@ func NewHandler(deps Deps) http.Handler {
 	})
 
 	var hCache cachedHealth
-	readCachedProbes := func(ctx context.Context) (bool, bool, *models.CatalogStats) {
-		now := time.Now()
+	readCachedProbes := func(callerCtx context.Context) (bool, bool, *models.CatalogStats) {
 		hCache.mu.Lock()
-		if now.Before(hCache.expires) {
-			dbOK, gpuOK, st := hCache.dbOK, hCache.gpuOK, hCache.stats
+		if hCache.hasCache && time.Now().Before(hCache.expires) {
+			snap := hCache.cached
 			hCache.mu.Unlock()
-			return dbOK, gpuOK, st
+			return snap.dbOK, snap.gpuOK, snap.stats
 		}
+		if call := hCache.inflight; call != nil {
+			hCache.mu.Unlock()
+			select {
+			case <-call.done:
+				return call.res.dbOK, call.res.gpuOK, call.res.stats
+			case <-callerCtx.Done():
+				return false, false, nil
+			}
+		}
+		call := &probeCall{done: make(chan struct{})}
+		hCache.inflight = call
 		hCache.mu.Unlock()
 
-		dbOK := deps.DB != nil && deps.DB.Ping(ctx)
-		gpuOK := deps.GPUConfigured && deps.GPUPinger != nil && deps.GPUPinger.Ping(ctx)
+		// Run probe on a detached timeout so caller cancellation never aborts or poisons shared cache.
+		probeCtx, cancelProbe := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancelProbe()
 
-		var stCopy *models.CatalogStats
-		if dbOK && deps.SearchEngine != nil {
+		var snap probeSnapshot
+		defer func() {
+			call.res = snap
+			hCache.mu.Lock()
+			if probeCtx.Err() == nil {
+				hCache.cached = snap
+				hCache.hasCache = true
+				hCache.expires = time.Now().Add(healthCacheTTL)
+			}
+			if hCache.inflight == call {
+				hCache.inflight = nil
+			}
+			hCache.mu.Unlock()
+			close(call.done)
+		}()
+
+		snap.dbOK = deps.DB != nil && deps.DB.Ping(probeCtx)
+		snap.gpuOK = deps.GPUConfigured && deps.GPUPinger != nil && deps.GPUPinger.Ping(probeCtx)
+
+		if snap.dbOK && deps.SearchEngine != nil {
 			cs := models.CrawlerStatus{Phase: "idle"}
 			if deps.GetCrawlerStatus != nil {
 				cs = deps.GetCrawlerStatus()
@@ -416,22 +474,15 @@ func NewHandler(deps Deps) http.Handler {
 			if deps.GetEmbedderStatus != nil {
 				es = deps.GetEmbedderStatus()
 			}
-			if st, err := deps.SearchEngine.GetCatalogStats(ctx, cs, es); err == nil {
+			if st, err := deps.SearchEngine.GetCatalogStats(probeCtx, cs, es); err == nil {
 				st.Crawler.LastError = ""
 				st.Embedder.LastError = ""
-				stCopy = &st
+				snap.stats = &st
 			} else {
 				slog.Warn("public health catalog stats lookup failed", "err", err)
 			}
 		}
-
-		hCache.mu.Lock()
-		hCache.dbOK = dbOK
-		hCache.gpuOK = gpuOK
-		hCache.stats = stCopy
-		hCache.expires = time.Now().Add(healthCacheTTL)
-		hCache.mu.Unlock()
-		return dbOK, gpuOK, stCopy
+		return snap.dbOK, snap.gpuOK, snap.stats
 	}
 
 	baseURL := resolvePublicBaseURL(deps.PublicBaseURL)
@@ -538,12 +589,16 @@ func NewHandler(deps Deps) http.Handler {
 		writeJSON(w, httpStatus, resp)
 	})
 
-	// GET /api/v1/stats (redacts internal error strings)
+	// GET /api/v1/stats (returns redacted PublicCatalogStats DTO only)
 	mux.HandleFunc("GET /api/v1/stats", func(w http.ResponseWriter, r *http.Request) {
 		if !enforceLimit(w, r, readLimiter) {
 			return
 		}
 		w.Header().Set("Cache-Control", "no-store")
+		if deps.SearchEngine == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"detail": "Search engine unavailable."})
+			return
+		}
 		cs := models.CrawlerStatus{Phase: "idle"}
 		if deps.GetCrawlerStatus != nil {
 			cs = deps.GetCrawlerStatus()
@@ -558,9 +613,7 @@ func NewHandler(deps Deps) http.Handler {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"detail": "Internal server error."})
 			return
 		}
-		stats.Crawler.LastError = ""
-		stats.Embedder.LastError = ""
-		writeJSON(w, http.StatusOK, stats)
+		writeJSON(w, http.StatusOK, stats.ToPublic())
 	})
 
 	// OAuth 2.1 & Auth UI routes are disabled in anonymous public MCP mode (Option A).

@@ -1,12 +1,14 @@
 package crawler
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,7 +21,10 @@ import (
 	"steam.cubus.sh/internal/models"
 )
 
-const tagSyncInterval = 7 * 24 * time.Hour
+const (
+	tagSyncInterval        = 7 * 24 * time.Hour
+	appListUpsertChunkSize = 500
+)
 
 // AppListEntry represents one discovered standalone Steam game.
 type AppListEntry struct {
@@ -130,7 +135,7 @@ func (w *Worker) Status() models.CrawlerStatus {
 	}
 	w.mu.RUnlock()
 
-	last429, total429 := w.steam.Backoff.Snapshot()
+	last429, total429 := w.steam.Snapshot429()
 	return models.CrawlerStatus{
 		Running:       running,
 		Phase:         phase,
@@ -208,10 +213,7 @@ func (w *Worker) runLoop(ctx context.Context) {
 			if ctx.Err() != nil {
 				return
 			}
-			safeErr := w.steam.safeText(err.Error())
-			if len(safeErr) > 300 {
-				safeErr = safeErr[:300]
-			}
+			safeErr := truncateRunes(w.steam.safeText(err.Error()), 300)
 			w.mu.Lock()
 			w.lastError = safeErr
 			w.mu.Unlock()
@@ -375,9 +377,13 @@ func (w *Worker) maybeSyncAppList(ctx context.Context) (bool, error) {
 		}
 		if prevEpoch, err := strconv.ParseInt(strings.TrimSpace(prevEpochRaw), 10, 64); err == nil && prevEpoch > 0 && lastSyncISO != "" {
 			ifModifiedSince = &prevEpoch
-			_ = w.store.SetMetadata(ctx, "app_list_active_since_epoch", strconv.FormatInt(prevEpoch, 10))
+			if err := w.store.SetMetadata(ctx, "app_list_active_since_epoch", strconv.FormatInt(prevEpoch, 10)); err != nil {
+				return false, err
+			}
 		} else {
-			_ = w.store.SetMetadata(ctx, "app_list_active_since_epoch", "")
+			if err := w.store.SetMetadata(ctx, "app_list_active_since_epoch", ""); err != nil {
+				return false, err
+			}
 		}
 	} else if activeEpoch, err := strconv.ParseInt(strings.TrimSpace(activeSinceRaw), 10, 64); err == nil && activeEpoch > 0 {
 		ifModifiedSince = &activeEpoch
@@ -410,19 +416,36 @@ func (w *Worker) maybeSyncAppList(ctx context.Context) (bool, error) {
 		return false, err
 	}
 
-	if haveMore && nextLast > lastAppID {
-		_ = w.store.SetMetadata(ctx, "app_list_last_appid", strconv.FormatInt(nextLast, 10))
+	if haveMore {
+		if nextLast <= lastAppID {
+			slog.Warn("GetAppList returned non-advancing cursor", "last_appid", lastAppID, "next_last_appid", nextLast)
+			return false, fmt.Errorf("%w: GetAppList cursor did not advance (last=%d next=%d)", ErrSteamAPI, lastAppID, nextLast)
+		}
+		if err := w.store.SetMetadata(ctx, "app_list_last_appid", strconv.FormatInt(nextLast, 10)); err != nil {
+			return false, err
+		}
 	} else {
-		_ = w.store.SetMetadata(ctx, "app_list_last_appid", "")
-		_ = w.store.SetMetadata(ctx, "app_list_active_since_epoch", "")
-		_ = w.store.SetMetadata(ctx, "last_app_list_sync_at", now.Format(time.RFC3339Nano))
-		_ = w.store.SetMetadata(ctx, "last_app_list_sync_epoch", strconv.FormatInt(now.Unix(), 10))
+		if err := w.store.SetMetadata(ctx, "app_list_last_appid", ""); err != nil {
+			return false, err
+		}
+		if err := w.store.SetMetadata(ctx, "app_list_active_since_epoch", ""); err != nil {
+			return false, err
+		}
+		if err := w.store.SetMetadata(ctx, "last_app_list_sync_at", now.Format(time.RFC3339Nano)); err != nil {
+			return false, err
+		}
+		if err := w.store.SetMetadata(ctx, "last_app_list_sync_epoch", strconv.FormatInt(now.Unix(), 10)); err != nil {
+			return false, err
+		}
 	}
 	slog.Info("GetAppList discovered/updated titles", "count", len(entries), "have_more", haveMore)
 	return true, nil
 }
 
 func (w *Worker) syncBasicBatch(ctx context.Context) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	appids, err := w.store.ListPendingBasicAppIDs(ctx, w.cfg.CrawlerBrowseBatchSize)
 	if err != nil || len(appids) == 0 {
 		return 0, err
@@ -432,15 +455,19 @@ func (w *Worker) syncBasicBatch(ctx context.Context) (int, error) {
 
 	items, err := w.steam.GetStoreBrowseItems(ctx, appids, "US", "english")
 	if err != nil {
-		if errors.Is(err, ErrSteamRateLimit) {
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
+		// Never poison all 50 appids on transient 5xx, network, or rate-limit errors.
+		if errors.Is(err, ErrSteamRateLimit) || errors.Is(err, ErrSteamTransient) {
 			return 0, err
 		}
-		safeErr := w.steam.safeText(err.Error())
-		if len(safeErr) > 400 {
-			safeErr = safeErr[:400]
-		}
+		safeErr := truncateRunes(w.steam.safeText(err.Error()), 400)
 		slog.Warn("basic browse batch failed", "count", len(appids), "first", appids[0], "err", safeErr)
 		for _, id := range appids {
+			if ctx.Err() != nil {
+				return 0, ctx.Err()
+			}
 			_ = w.store.RecordTitleError(ctx, id, safeErr)
 		}
 		return len(appids), nil
@@ -461,6 +488,9 @@ func (w *Worker) syncBasicBatch(ctx context.Context) (int, error) {
 }
 
 func (w *Worker) enrichNextTitle(ctx context.Context, refreshMode bool) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	appid, ok, err := w.store.NextTitleToEnrich(ctx, refreshMode)
 	if err != nil || !ok {
 		return false, err
@@ -475,10 +505,7 @@ func (w *Worker) enrichNextTitle(ctx context.Context, refreshMode bool) (bool, e
 		if errors.Is(err, ErrSteamRateLimit) || ctx.Err() != nil {
 			return false, err
 		}
-		safeErr := w.steam.safeText(err.Error())
-		if len(safeErr) > 400 {
-			safeErr = safeErr[:400]
-		}
+		safeErr := truncateRunes(w.steam.safeText(err.Error()), 400)
 		slog.Warn("failed enriching title", "appid", appid, "err", safeErr)
 		_ = w.store.RecordTitleError(ctx, appid, safeErr)
 		return true, nil
@@ -488,8 +515,14 @@ func (w *Worker) enrichNextTitle(ctx context.Context, refreshMode bool) (bool, e
 
 // EnrichTitle collects all Signals for a single Steam Title and saves them atomically.
 func (w *Worker) EnrichTitle(ctx context.Context, appid int64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	enDetails, err := w.steam.GetAppDetails(ctx, appid, "english", "us")
 	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	koDetails, err := w.steam.GetAppDetails(ctx, appid, "koreana", "kr")
@@ -498,12 +531,21 @@ func (w *Worker) EnrichTitle(ctx context.Context, appid int64) error {
 	}
 	parsedTitle, relatedApps := ParseAppDetails(appid, enDetails, koDetails)
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	enSummary, enReviews, err := w.steam.GetAppReviews(ctx, appid, "english", "all", 30)
 	if err != nil {
 		return err
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	_, koReviews, err := w.steam.GetAppReviews(ctx, appid, "koreana", "all", 20)
 	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	_, negReviews, err := w.steam.GetAppReviews(ctx, appid, "all", "negative", 15)
@@ -512,9 +554,12 @@ func (w *Worker) EnrichTitle(ctx context.Context, appid int64) error {
 	}
 
 	rawByID := make(map[string]map[string]any)
-	rawList := make([]map[string]any, 0, len(enReviews)+len(koReviews)+len(negReviews))
+	rawList := make([]map[string]any, 0, min(MaxReviews, len(enReviews)+len(koReviews)+len(negReviews)))
 	for _, list := range [][]map[string]any{enReviews, koReviews, negReviews} {
 		for _, rev := range list {
+			if len(rawList) >= MaxReviews {
+				break
+			}
 			recID := strings.TrimSpace(toString(rev["recommendationid"]))
 			if recID == "" {
 				continue
@@ -524,21 +569,24 @@ func (w *Worker) EnrichTitle(ctx context.Context, appid int64) error {
 				rawList = append(rawList, rev)
 			}
 		}
+		if len(rawList) >= MaxReviews {
+			break
+		}
 	}
 	medianPlaytime := ComputeMedianPlaytime(rawList)
 
 	reviews := make([]models.ReviewItem, 0, len(rawList))
 	for _, rev := range rawList {
+		if len(reviews) >= MaxReviews {
+			break
+		}
 		recID := strings.TrimSpace(toString(rev["recommendationid"]))
 		author := asMap(rev["author"])
 		lang := strings.TrimSpace(toString(rev["language"]))
 		if lang == "" {
 			lang = "english"
 		}
-		text := toString(rev["review"])
-		if len([]rune(text)) > 4000 {
-			text = string([]rune(text)[:4000])
-		}
+		text := truncateRunes(toString(rev["review"]), 4000)
 		votesUp, _ := toInt(rev["votes_up"])
 		ptForever, _ := toInt(author["playtime_forever"])
 		ptAtRev, _ := toInt(author["playtime_at_review"])
@@ -566,32 +614,54 @@ func (w *Worker) EnrichTitle(ctx context.Context, appid int64) error {
 		})
 	}
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	deckCategory, deckDetails := "unknown", map[string]any{}
 	if deckPayload, err := w.steam.GetDeckCompatibility(ctx, appid); err == nil {
 		deckCategory, deckDetails = ParseDeckCompatibility(deckPayload)
+	} else if ctx.Err() != nil {
+		return ctx.Err()
 	} else if errors.Is(err, ErrSteamRateLimit) {
 		return err
 	}
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	var similarIDs []int64
 	if ids, err := w.steam.GetMoreLikeThis(ctx, appid, 20); err == nil {
 		similarIDs = ids
+	} else if ctx.Err() != nil {
+		return ctx.Err()
 	} else if errors.Is(err, ErrSteamRateLimit) {
 		return err
 	}
 
 	var achievements []models.AchievementItem
 	if w.steam.HasAPIKey() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		schemaAch, err := w.steam.GetAchievementsSchema(ctx, appid)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if errors.Is(err, ErrSteamRateLimit) {
 			return err
 		}
 		if err == nil && len(schemaAch) > 0 {
 			pctMap, pctErr := w.steam.GetGlobalAchievementPercentages(ctx, appid)
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			if errors.Is(pctErr, ErrSteamRateLimit) {
 				return pctErr
 			}
 			for _, ach := range schemaAch {
+				if len(achievements) >= MaxAchievements {
+					break
+				}
 				apiName := strings.TrimSpace(toString(ach["name"]))
 				if apiName == "" {
 					continue
@@ -613,9 +683,15 @@ func (w *Worker) EnrichTitle(ctx context.Context, appid int64) error {
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	var patchNotes []models.PatchNoteItem
 	var latestPatchAt *time.Time
 	rawNews, err := w.steam.GetPatchNotes(ctx, appid, 10)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	if errors.Is(err, ErrSteamRateLimit) {
 		return err
 	}
@@ -634,14 +710,8 @@ func (w *Worker) EnrichTitle(ctx context.Context, appid int64) error {
 					latestPatchAt = &cp
 				}
 			}
-			title := strings.TrimSpace(toString(item["title"]))
-			if len([]rune(title)) > 300 {
-				title = string([]rune(title)[:300])
-			}
-			snippet := StripHTML(toString(item["contents"]))
-			if len([]rune(snippet)) > 1000 {
-				snippet = string([]rune(snippet)[:1000])
-			}
+			title := truncateRunes(strings.TrimSpace(toString(item["title"])), 300)
+			snippet := truncateRunes(StripHTML(toString(item["contents"])), 1000)
 			patchNotes = append(patchNotes, models.PatchNoteItem{
 				GID:             gid,
 				Title:           title,
@@ -649,6 +719,10 @@ func (w *Worker) EnrichTitle(ctx context.Context, appid int64) error {
 				PublishedAt:     pubDT,
 			})
 		}
+	}
+
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
 	reviewsTotal, _ := toInt(enSummary["total_reviews"])
@@ -711,12 +785,18 @@ func (s *PGStore) SetMetadata(ctx context.Context, key, value string) error {
 	return s.db.SetMetadata(ctx, key, value)
 }
 
+func rollbackWithTimeout(ctx context.Context, tx pgx.Tx) {
+	rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
+	_ = tx.Rollback(rbCtx)
+}
+
 func (s *PGStore) UpsertTags(ctx context.Context, tags []TagUpsert) error {
 	tx, err := s.db.Pool().Begin(ctx)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
+	defer rollbackWithTimeout(ctx, tx)
 
 	for _, t := range tags {
 		if _, err := tx.Exec(ctx,
@@ -734,13 +814,33 @@ func (s *PGStore) UpsertTags(ctx context.Context, tags []TagUpsert) error {
 }
 
 func (s *PGStore) UpsertAppListPage(ctx context.Context, entries []AppListEntry) error {
+	if len(entries) == 0 {
+		return nil
+	}
+	sorted := slices.Clone(entries)
+	slices.SortFunc(sorted, func(a, b AppListEntry) int {
+		return cmp.Compare(a.AppID, b.AppID)
+	})
+	for start := 0; start < len(sorted); start += appListUpsertChunkSize {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		end := min(start+appListUpsertChunkSize, len(sorted))
+		if err := s.upsertAppListChunk(ctx, sorted[start:end]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *PGStore) upsertAppListChunk(ctx context.Context, chunk []AppListEntry) error {
 	tx, err := s.db.Pool().Begin(ctx)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
+	defer rollbackWithTimeout(ctx, tx)
 
-	for _, e := range entries {
+	for _, e := range chunk {
 		var existingMod *time.Time
 		err := tx.QueryRow(ctx, "SELECT last_modified_steam FROM titles WHERE appid = $1", e.AppID).Scan(&existingMod)
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
@@ -754,7 +854,9 @@ func (s *PGStore) UpsertAppListPage(ctx context.Context, entries []AppListEntry)
 			 ON CONFLICT (appid) DO UPDATE
 			   SET name = COALESCE(NULLIF(EXCLUDED.name, ''), titles.name),
 			       last_modified_steam = COALESCE(EXCLUDED.last_modified_steam, titles.last_modified_steam),
-			       updated_at = NOW()`,
+			       updated_at = NOW()
+			 WHERE titles.name IS DISTINCT FROM COALESCE(NULLIF(EXCLUDED.name, ''), titles.name)
+			    OR titles.last_modified_steam IS DISTINCT FROM COALESCE(EXCLUDED.last_modified_steam, titles.last_modified_steam)`,
 			e.AppID, e.Name, e.LastModified, e.Name,
 		); err != nil {
 			return err
@@ -763,11 +865,8 @@ func (s *PGStore) UpsertAppListPage(ctx context.Context, entries []AppListEntry)
 			`INSERT INTO crawl_state (appid)
 			 VALUES ($1)
 			 ON CONFLICT (appid) DO UPDATE
-			   SET next_refresh_at = CASE
-			       WHEN $2 AND crawl_state.details_synced_at IS NOT NULL
-			         THEN LEAST(COALESCE(crawl_state.next_refresh_at, NOW()), NOW())
-			       ELSE crawl_state.next_refresh_at
-			     END`,
+			   SET next_refresh_at = LEAST(COALESCE(crawl_state.next_refresh_at, NOW()), NOW())
+			 WHERE $2 AND crawl_state.details_synced_at IS NOT NULL`,
 			e.AppID, isNewer,
 		); err != nil {
 			return err
@@ -806,7 +905,7 @@ func (s *PGStore) SaveBasicBrowseBatch(ctx context.Context, requestedAppIDs []in
 	if err != nil {
 		return err
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
+	defer rollbackWithTimeout(ctx, tx)
 
 	for _, upd := range updates {
 		p := upd.Title
@@ -913,7 +1012,7 @@ func (s *PGStore) SaveEnrichedTitle(ctx context.Context, p EnrichPayload) error 
 	if err != nil {
 		return err
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
+	defer rollbackWithTimeout(ctx, tx)
 
 	tagRows, err := tx.Query(ctx,
 		`SELECT tg.name_en, tg.name_ko

@@ -13,7 +13,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
+	"steam.cubus.sh/internal/auth"
 	"steam.cubus.sh/internal/models"
 	"steam.cubus.sh/internal/search"
 )
@@ -24,9 +26,22 @@ const (
 	ServerVersion                = "0.1.0"
 	MinMCPTokenLen               = 16
 	MaxMCPRequestBodyBytes int64 = 1 * 1024 * 1024 // 1 MiB
+	MaxBatchSize                 = 20
 	MaxQueryChars                = 500
 	MaxVisualImages              = 6
+	BatchTimeout                 = 55 * time.Second
+	SearchToolTimeout            = 25 * time.Second
+	LookupToolTimeout            = 10 * time.Second
+	maxReflectedNameRunes        = 64
 )
+
+// ToolDescriptor describes an MCP tool for both tools/list and public discovery documents.
+type ToolDescriptor struct {
+	Name        string         `json:"name"`
+	Description string         `json:"description"`
+	Cost        int            `json:"-"`
+	InputSchema map[string]any `json:"inputSchema"`
+}
 
 const serverInstructions = "Steam catalog multimodal discovery engine for steam.cubus.sh. " +
 	"Search workflow: (1) clarify user preferences/constraints first; " +
@@ -66,15 +81,17 @@ type Deps struct {
 	PublicBaseURL       string
 	AllowAnonymous      bool
 	GlobalLimiter       *GlobalCostLimiter
+	UnauthLimiter       *auth.Limiter
 	GetCrawlerStatus    func() models.CrawlerStatus
 	GetEmbedderStatus   func() models.EmbedderStatus
 }
 
 // Handler serves JSON-RPC 2.0 Streamable HTTP MCP (2025-03-26) with global cost-based rate limiting.
 type Handler struct {
-	deps    Deps
-	token   []byte
-	limiter *GlobalCostLimiter
+	deps          Deps
+	token         []byte
+	limiter       *GlobalCostLimiter
+	unauthLimiter *auth.Limiter
 }
 
 func NewHandler(deps Deps) (*Handler, error) {
@@ -86,10 +103,15 @@ func NewHandler(deps Deps) (*Handler, error) {
 	if limiter == nil {
 		limiter = NewGlobalCostLimiter(DefaultGlobalRatePerSec, DefaultGlobalBurst, nil)
 	}
+	unauthLimiter := deps.UnauthLimiter
+	if !deps.AllowAnonymous && unauthLimiter == nil {
+		unauthLimiter = auth.NewLimiter(20, 20)
+	}
 	return &Handler{
-		deps:    deps,
-		token:   []byte(validated),
-		limiter: limiter,
+		deps:          deps,
+		token:         []byte(validated),
+		limiter:       limiter,
+		unauthLimiter: unauthLimiter,
 	}, nil
 }
 
@@ -101,6 +123,19 @@ func (h *Handler) HealthStatus() HealthSnapshot {
 	}
 }
 
+func (h *Handler) checkPreReadAdmission(w http.ResponseWriter, method string) bool {
+	if h.limiter == nil {
+		return true
+	}
+	if saturated, retryAfter := h.limiter.RejectIfSaturated(); saturated {
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+		w.Header().Set("Cache-Control", "no-store")
+		writeRPCError(w, method, http.StatusTooManyRequests, -32029, "global rate limit exceeded; retry later")
+		return false
+	}
+	return true
+}
+
 func (h *Handler) enforceGlobalLimit(w http.ResponseWriter, method string, cost int) bool {
 	if h.limiter == nil {
 		return true
@@ -109,7 +144,7 @@ func (h *Handler) enforceGlobalLimit(w http.ResponseWriter, method string, cost 
 	if !allowed {
 		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
 		w.Header().Set("Cache-Control", "no-store")
-		writeJSONError(w, method, http.StatusTooManyRequests, "global rate limit exceeded; retry later")
+		writeRPCError(w, method, http.StatusTooManyRequests, -32029, "global rate limit exceeded; retry later")
 		return false
 	}
 	return true
@@ -163,11 +198,25 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if len(h.token) > 0 && constantTimeTokenEqual(rawToken, h.token) {
 				authorized = true
 			} else if h.deps.OAuthVerifier != nil {
+				ipKey := auth.RateLimitIPKey(auth.ExtractClientIP(r))
+				if h.unauthLimiter != nil && h.unauthLimiter.IsThrottled(ipKey) {
+					w.Header().Set("Retry-After", "60")
+					writeRPCError(w, r.Method, http.StatusTooManyRequests, -32029, "too many authentication failures; retry later")
+					return
+				}
+				if h.limiter != nil && h.limiter.PeekAvailable() < 1 {
+					if !h.checkPreReadAdmission(w, r.Method) {
+						return
+					}
+				}
 				ok, err := h.deps.OAuthVerifier(r.Context(), rawToken)
 				if err != nil {
-					slog.Error("MCP OAuth token verification failed", "err", err)
+					logToolFailure("MCP OAuth token verification failed", err)
 					writeJSONError(w, r.Method, http.StatusInternalServerError, "authentication service error")
 					return
+				}
+				if !ok && h.unauthLimiter != nil {
+					h.unauthLimiter.Allow(ipKey)
 				}
 				authorized = ok
 			}
@@ -203,7 +252,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	raw, err := readBounded(r, MaxMCPRequestBodyBytes)
+	// Shed saturated bursts before allocating up to MaxMCPRequestBodyBytes.
+	if !h.checkPreReadAdmission(w, r.Method) {
+		return
+	}
+
+	raw, err := readBounded(w, r, MaxMCPRequestBodyBytes)
 	if err != nil {
 		if !h.enforceGlobalLimit(w, r.Method, 1) {
 			return
@@ -243,14 +297,14 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
-		if len(batch) > 20 {
+		if len(batch) > MaxBatchSize {
 			if !h.enforceGlobalLimit(w, r.Method, 1) {
 				return
 			}
 			writeRPC(w, http.StatusBadRequest, rpcResponse{
 				JSONRPC: "2.0",
 				ID:      json.RawMessage("null"),
-				Error:   &rpcError{Code: -32600, Message: "Batch size exceeds maximum of 20"},
+				Error:   &rpcError{Code: -32600, Message: fmt.Sprintf("Batch size exceeds maximum of %d", MaxBatchSize)},
 			})
 			return
 		}
@@ -258,12 +312,36 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		for _, req := range batch {
 			totalCost += CostForRequest(req)
 		}
+		if h.limiter != nil && totalCost > h.limiter.Capacity() {
+			writeRPC(w, http.StatusBadRequest, rpcResponse{
+				JSONRPC: "2.0",
+				ID:      json.RawMessage("null"),
+				Error:   &rpcError{Code: -32600, Message: "Batch cost exceeds global rate-limit burst capacity"},
+			})
+			return
+		}
 		if !h.enforceGlobalLimit(w, r.Method, totalCost) {
 			return
 		}
+		batchCtx, cancelBatch := context.WithTimeout(r.Context(), BatchTimeout)
+		defer cancelBatch()
 		responses := make([]rpcResponse, 0, len(batch))
 		for _, req := range batch {
-			if resp, hasResp := h.handleOne(r.Context(), req); hasResp {
+			if err := batchCtx.Err(); err != nil {
+				if len(bytes.TrimSpace(req.ID)) > 0 && !strings.HasPrefix(req.Method, "notifications/") {
+					msg := "Request canceled"
+					if errors.Is(err, context.DeadlineExceeded) {
+						msg = "Batch deadline exceeded"
+					}
+					responses = append(responses, rpcResponse{
+						JSONRPC: "2.0",
+						ID:      nonNullID(req.ID),
+						Error:   &rpcError{Code: -32000, Message: msg},
+					})
+				}
+				continue
+			}
+			if resp, hasResp := h.handleOne(batchCtx, req); hasResp {
 				responses = append(responses, resp)
 			}
 		}
@@ -290,7 +368,16 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !h.enforceGlobalLimit(w, r.Method, CostForRequest(req)) {
+	reqCost := CostForRequest(req)
+	if h.limiter != nil && reqCost > h.limiter.Capacity() {
+		writeRPC(w, http.StatusBadRequest, rpcResponse{
+			JSONRPC: "2.0",
+			ID:      nonNullID(req.ID),
+			Error:   &rpcError{Code: -32600, Message: "Request cost exceeds global rate-limit burst capacity"},
+		})
+		return
+	}
+	if !h.enforceGlobalLimit(w, r.Method, reqCost) {
 		return
 	}
 
@@ -358,9 +445,7 @@ func (h *Handler) handleOne(ctx context.Context, req rpcRequest) (rpcResponse, b
 		return rpcResponse{
 			JSONRPC: "2.0",
 			ID:      id,
-			Result: map[string]any{
-				"tools": toolDefinitions(),
-			},
+			Result:  cachedToolsListResult,
 		}, true
 
 	case "tools/call":
@@ -385,15 +470,36 @@ func (h *Handler) handleOne(ctx context.Context, req rpcRequest) (rpcResponse, b
 		return rpcResponse{
 			JSONRPC: "2.0",
 			ID:      id,
-			Error:   &rpcError{Code: -32601, Message: fmt.Sprintf("Method not found: %s", req.Method)},
+			Error:   &rpcError{Code: -32601, Message: fmt.Sprintf("Method not found: %s", truncateLabel(req.Method, maxReflectedNameRunes))},
 		}, true
 	}
 }
 
+func toolTimeout(name string) time.Duration {
+	switch name {
+	case "search_titles", "find_similar_titles":
+		return SearchToolTimeout
+	default:
+		return LookupToolTimeout
+	}
+}
+
 func (h *Handler) dispatchTool(ctx context.Context, name string, rawArgs json.RawMessage) (callToolResult, *rpcError) {
+	switch name {
+	case "search_titles", "find_similar_titles", "get_title_details", "inspect_title_visuals", "get_catalog_stats":
+	default:
+		return callToolResult{}, &rpcError{Code: -32602, Message: fmt.Sprintf("Unknown tool: %s", truncateLabel(name, maxReflectedNameRunes))}
+	}
+	if h.deps.SearchEngine == nil {
+		return toolError("search engine unavailable"), nil
+	}
 	if len(bytes.TrimSpace(rawArgs)) == 0 {
 		rawArgs = json.RawMessage("{}")
 	}
+
+	toolCtx, cancel := context.WithTimeout(ctx, toolTimeout(name))
+	defer cancel()
+
 	start := time.Now()
 	var (
 		res   callToolResult
@@ -401,17 +507,15 @@ func (h *Handler) dispatchTool(ctx context.Context, name string, rawArgs json.Ra
 	)
 	switch name {
 	case "search_titles":
-		res, attrs = h.toolSearchTitles(ctx, rawArgs)
+		res, attrs = h.toolSearchTitles(toolCtx, rawArgs)
 	case "find_similar_titles":
-		res, attrs = h.toolFindSimilarTitles(ctx, rawArgs)
+		res, attrs = h.toolFindSimilarTitles(toolCtx, rawArgs)
 	case "get_title_details":
-		res, attrs = h.toolGetTitleDetails(ctx, rawArgs)
+		res, attrs = h.toolGetTitleDetails(toolCtx, rawArgs)
 	case "inspect_title_visuals":
-		res, attrs = h.toolInspectTitleVisuals(ctx, rawArgs)
+		res, attrs = h.toolInspectTitleVisuals(toolCtx, rawArgs)
 	case "get_catalog_stats":
-		res, attrs = h.toolGetCatalogStats(ctx)
-	default:
-		return callToolResult{}, &rpcError{Code: -32602, Message: fmt.Sprintf("Unknown tool: %s", name)}
+		res, attrs = h.toolGetCatalogStats(toolCtx, rawArgs)
 	}
 
 	respBytes := 0
@@ -455,10 +559,11 @@ func (h *Handler) toolSearchTitles(ctx context.Context, rawArgs json.RawMessage)
 		Limit              *int     `json:"limit"`
 		Offset             *int     `json:"offset"`
 	}
-	dec := json.NewDecoder(bytes.NewReader(rawArgs))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&args); err != nil {
-		return toolError(fmt.Sprintf("invalid search_titles arguments: %v", err)), nil
+	if msg := decodeStrictArgs("search_titles", rawArgs, &args, false); msg != "" {
+		return toolError(msg), nil
+	}
+	if containsNUL(args.TextQuery, args.VisualQuery, args.AudioQuery, args.ReleaseAfter, args.ReleaseBefore) {
+		return toolError("string arguments must not contain NUL bytes"), nil
 	}
 
 	var relAfter, relBefore *models.DateOnly
@@ -519,7 +624,7 @@ func (h *Handler) toolSearchTitles(ctx context.Context, rawArgs json.RawMessage)
 		Offset:      offset,
 	})
 	if err != nil {
-		slog.Error("MCP search_titles failed", "err", err)
+		logToolFailure("MCP search_titles failed", err)
 		return toolError("search_titles failed"), []any{"filter_mode", trace.FilterMode, "gpu_ms", trace.GPUMS, "probe_ms", trace.ProbeMS, "db_ms", trace.DBMS}
 	}
 	return jsonTextResult(res), []any{
@@ -535,6 +640,11 @@ func (h *Handler) toolSearchTitles(ctx context.Context, rawArgs json.RawMessage)
 	}
 }
 
+type foundSimilarResponse struct {
+	Found bool `json:"found"`
+	*models.SimilarResult
+}
+
 func (h *Handler) toolFindSimilarTitles(ctx context.Context, rawArgs json.RawMessage) (callToolResult, []any) {
 	var args struct {
 		AppIDOrTitle      any      `json:"appid_or_title"`
@@ -542,19 +652,36 @@ func (h *Handler) toolFindSimilarTitles(ctx context.Context, rawArgs json.RawMes
 		IncludeValveGraph *bool    `json:"include_valve_graph"`
 		Limit             *int     `json:"limit"`
 	}
-	dec := json.NewDecoder(bytes.NewReader(rawArgs))
-	dec.UseNumber()
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&args); err != nil {
-		return toolError(fmt.Sprintf("invalid find_similar_titles arguments: %v", err)), nil
+	if msg := decodeStrictArgs("find_similar_titles", rawArgs, &args, true); msg != "" {
+		return toolError(msg), nil
 	}
 	seedQuery, err := validateAppIDOrTitle(args.AppIDOrTitle)
 	if err != nil {
 		return toolError(err.Error()), nil
 	}
-	channels := args.Channels
-	if channels == nil {
+	var channels []string
+	if args.Channels == nil {
 		channels = []string{"text", "visual", "audio"}
+	} else {
+		if len(args.Channels) > 3 {
+			return toolError("channels must contain at most 3 entries"), nil
+		}
+		seen := make(map[string]struct{}, len(args.Channels))
+		channels = make([]string, 0, len(args.Channels))
+		for _, ch := range args.Channels {
+			if strings.ContainsRune(ch, 0) {
+				return toolError("channels must not contain NUL bytes"), nil
+			}
+			switch ch {
+			case "text", "visual", "audio":
+				if _, ok := seen[ch]; !ok {
+					seen[ch] = struct{}{}
+					channels = append(channels, ch)
+				}
+			default:
+				return toolError("channels entries must be one of: text, visual, audio"), nil
+			}
+		}
 	}
 	includeValve := true
 	if args.IncludeValveGraph != nil {
@@ -567,7 +694,7 @@ func (h *Handler) toolFindSimilarTitles(ctx context.Context, rawArgs json.RawMes
 
 	res, err := h.deps.SearchEngine.FindSimilarTitles(ctx, seedQuery, channels, includeValve, limit)
 	if err != nil {
-		slog.Error("MCP find_similar_titles failed", "err", err)
+		logToolFailure("MCP find_similar_titles failed", err)
 		return toolError("find_similar_titles failed"), nil
 	}
 	if res == nil {
@@ -577,11 +704,7 @@ func (h *Handler) toolFindSimilarTitles(ctx context.Context, rawArgs json.RawMes
 			"error": "Seed title not found in catalog.",
 		}), []any{"found", false}
 	}
-	b, _ := json.Marshal(res)
-	var m map[string]any
-	_ = json.Unmarshal(b, &m)
-	m["found"] = true
-	return jsonTextResult(m), []any{
+	return jsonTextResult(foundSimilarResponse{Found: true, SimilarResult: res}), []any{
 		"found", true,
 		"seed_appid", res.SeedTitle.AppID,
 		"channels", strings.Join(res.ActiveChannels, ","),
@@ -589,15 +712,17 @@ func (h *Handler) toolFindSimilarTitles(ctx context.Context, rawArgs json.RawMes
 	}
 }
 
+type foundTitleDetailsResponse struct {
+	Found bool `json:"found"`
+	*models.TitleDetails
+}
+
 func (h *Handler) toolGetTitleDetails(ctx context.Context, rawArgs json.RawMessage) (callToolResult, []any) {
 	var args struct {
 		AppID any `json:"appid"`
 	}
-	dec := json.NewDecoder(bytes.NewReader(rawArgs))
-	dec.UseNumber()
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&args); err != nil {
-		return toolError(fmt.Sprintf("invalid get_title_details arguments: %v", err)), nil
+	if msg := decodeStrictArgs("get_title_details", rawArgs, &args, true); msg != "" {
+		return toolError(msg), nil
 	}
 	appid, err := validateAppID(args.AppID)
 	if err != nil {
@@ -606,7 +731,7 @@ func (h *Handler) toolGetTitleDetails(ctx context.Context, rawArgs json.RawMessa
 
 	details, err := h.deps.SearchEngine.GetTitleDetails(ctx, appid)
 	if err != nil {
-		slog.Error("MCP get_title_details failed", "err", err)
+		logToolFailure("MCP get_title_details failed", err, "appid", appid)
 		return toolError("get_title_details failed"), []any{"appid", appid}
 	}
 	if details == nil {
@@ -616,11 +741,7 @@ func (h *Handler) toolGetTitleDetails(ctx context.Context, rawArgs json.RawMessa
 			"error": "Title not found in catalog.",
 		}), []any{"appid", appid, "found", false}
 	}
-	b, _ := json.Marshal(details)
-	var m map[string]any
-	_ = json.Unmarshal(b, &m)
-	m["found"] = true
-	return jsonTextResult(m), []any{"appid", appid, "found", true}
+	return jsonTextResult(foundTitleDetailsResponse{Found: true, TitleDetails: details}), []any{"appid", appid, "found", true}
 }
 
 func (h *Handler) toolInspectTitleVisuals(ctx context.Context, rawArgs json.RawMessage) (callToolResult, []any) {
@@ -628,11 +749,8 @@ func (h *Handler) toolInspectTitleVisuals(ctx context.Context, rawArgs json.RawM
 		AppID     any  `json:"appid"`
 		MaxImages *int `json:"max_images"`
 	}
-	dec := json.NewDecoder(bytes.NewReader(rawArgs))
-	dec.UseNumber()
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&args); err != nil {
-		return toolError(fmt.Sprintf("invalid inspect_title_visuals arguments: %v", err)), nil
+	if msg := decodeStrictArgs("inspect_title_visuals", rawArgs, &args, true); msg != "" {
+		return toolError(msg), nil
 	}
 	appid, err := validateAppID(args.AppID)
 	if err != nil {
@@ -645,7 +763,7 @@ func (h *Handler) toolInspectTitleVisuals(ctx context.Context, rawArgs json.RawM
 
 	assets, err := h.deps.SearchEngine.GetTitleVisualURLs(ctx, appid, maxImgs)
 	if err != nil {
-		slog.Error("MCP inspect_title_visuals DB lookup failed", "err", err)
+		logToolFailure("MCP inspect_title_visuals DB lookup failed", err, "appid", appid)
 		return toolError("failed to lookup visual assets"), []any{"appid", appid}
 	}
 	storeURL := fmt.Sprintf("https://store.steampowered.com/app/%d/", appid)
@@ -677,7 +795,11 @@ func (h *Handler) toolInspectTitleVisuals(ctx context.Context, rawArgs json.RawM
 	}), []any{"appid", appid, "images", len(images)}
 }
 
-func (h *Handler) toolGetCatalogStats(ctx context.Context) (callToolResult, []any) {
+func (h *Handler) toolGetCatalogStats(ctx context.Context, rawArgs json.RawMessage) (callToolResult, []any) {
+	var args struct{}
+	if msg := decodeStrictArgs("get_catalog_stats", rawArgs, &args, false); msg != "" {
+		return toolError(msg), nil
+	}
 	cs := models.CrawlerStatus{Phase: "idle"}
 	if h.deps.GetCrawlerStatus != nil {
 		cs = h.deps.GetCrawlerStatus()
@@ -688,10 +810,10 @@ func (h *Handler) toolGetCatalogStats(ctx context.Context) (callToolResult, []an
 	}
 	stats, err := h.deps.SearchEngine.GetCatalogStats(ctx, cs, es)
 	if err != nil {
-		slog.Error("MCP get_catalog_stats failed", "err", err)
+		logToolFailure("MCP get_catalog_stats failed", err)
 		return toolError("get_catalog_stats failed"), nil
 	}
-	return jsonTextResult(stats), []any{"total_titles", stats.TotalTitles}
+	return jsonTextResult(stats.ToPublic()), []any{"total_titles", stats.TotalTitles}
 }
 
 func validateAppID(v any) (int64, error) {
@@ -725,6 +847,9 @@ func validateAppIDOrTitle(v any) (string, error) {
 		}
 		return strconv.FormatInt(id, 10), nil
 	case string:
+		if strings.ContainsRune(x, 0) {
+			return "", errors.New("appid_or_title must not contain NUL bytes")
+		}
 		cleaned := strings.TrimSpace(x)
 		if cleaned == "" {
 			return "", errors.New("appid_or_title must not be empty")
@@ -743,10 +868,72 @@ func validateAppIDOrTitle(v any) (string, error) {
 
 func trimQuery(s string) string {
 	cleaned := strings.TrimSpace(s)
-	if len([]rune(cleaned)) > MaxQueryChars {
-		return string([]rune(cleaned)[:MaxQueryChars])
+	if len(cleaned) <= MaxQueryChars {
+		return cleaned
+	}
+	count := 0
+	for i := range cleaned {
+		if count == MaxQueryChars {
+			return cleaned[:i]
+		}
+		count++
 	}
 	return cleaned
+}
+
+func truncateLabel(s string, maxRunes int) string {
+	var b strings.Builder
+	count := 0
+	for _, r := range s {
+		if unicode.IsControl(r) {
+			continue
+		}
+		if count >= maxRunes {
+			break
+		}
+		b.WriteRune(r)
+		count++
+	}
+	return b.String()
+}
+
+func containsNUL(vals ...string) bool {
+	for _, s := range vals {
+		if strings.ContainsRune(s, 0) {
+			return true
+		}
+	}
+	return false
+}
+
+func decodeStrictArgs(toolName string, rawArgs json.RawMessage, dst any, useNumber bool) string {
+	dec := json.NewDecoder(bytes.NewReader(rawArgs))
+	if useNumber {
+		dec.UseNumber()
+	}
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		if strings.HasPrefix(err.Error(), "json: unknown field ") {
+			return fmt.Sprintf("invalid %s arguments: unknown field", toolName)
+		}
+		return fmt.Sprintf("invalid %s arguments: malformed JSON or invalid field type", toolName)
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return fmt.Sprintf("invalid %s arguments: trailing JSON content", toolName)
+	}
+	return ""
+}
+
+func logToolFailure(msg string, err error, attrs ...any) {
+	args := make([]any, 0, 2+len(attrs))
+	args = append(args, "err", err)
+	args = append(args, attrs...)
+	if errors.Is(err, context.Canceled) {
+		slog.Debug(msg, args...)
+		return
+	}
+	slog.Error(msg, args...)
 }
 
 func toolError(msg string) callToolResult {
@@ -789,7 +976,7 @@ func constantTimeTokenEqual(raw string, expected []byte) bool {
 
 var errTooLarge = errors.New("request body too large")
 
-func readBounded(r *http.Request, maxBytes int64) ([]byte, error) {
+func readBounded(w http.ResponseWriter, r *http.Request, maxBytes int64) ([]byte, error) {
 	if clVals := r.Header.Values("Content-Length"); len(clVals) > 1 {
 		return nil, errors.New("invalid Content-Length header")
 	} else if len(clVals) == 1 {
@@ -801,12 +988,13 @@ func readBounded(r *http.Request, maxBytes int64) ([]byte, error) {
 			return nil, errTooLarge
 		}
 	}
-	raw, err := io.ReadAll(io.LimitReader(r.Body, maxBytes+1))
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBytes))
 	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			return nil, errTooLarge
+		}
 		return nil, errors.New("failed to read request body")
-	}
-	if int64(len(raw)) > maxBytes {
-		return nil, errTooLarge
 	}
 	return raw, nil
 }
@@ -824,6 +1012,20 @@ func writeRPC(w http.ResponseWriter, status int, resp rpcResponse) {
 	_ = json.NewEncoder(w).Encode(resp)
 }
 
+func writeRPCError(w http.ResponseWriter, method string, status, code int, message string) {
+	body, _ := json.Marshal(rpcResponse{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage("null"),
+		Error:   &rpcError{Code: code, Message: message},
+	})
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	w.WriteHeader(status)
+	if method != http.MethodHead {
+		_, _ = w.Write(body)
+	}
+}
+
 func writeJSONError(w http.ResponseWriter, method string, status int, message string) {
 	body, _ := json.Marshal(map[string]string{"error": message})
 	w.Header().Set("Content-Type", "application/json")
@@ -834,12 +1036,18 @@ func writeJSONError(w http.ResponseWriter, method string, status int, message st
 	}
 }
 
-func toolDefinitions() []map[string]any {
-	return []map[string]any{
+var (
+	canonicalTools        []ToolDescriptor
+	cachedToolsListResult json.RawMessage
+)
+
+func init() {
+	canonicalTools = []ToolDescriptor{
 		{
-			"name":        "search_titles",
-			"description": "Hybrid 3-channel (Text, Visual, Audio) + FTS + structured filter search across Steam Titles.",
-			"inputSchema": map[string]any{
+			Name:        "search_titles",
+			Cost:        CostForTool("search_titles"),
+			Description: "Hybrid 3-channel (Text, Visual, Audio) + FTS + structured filter search across Steam Titles.",
+			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"text_query":           map[string]any{"type": "string", "maxLength": MaxQueryChars},
@@ -868,9 +1076,10 @@ func toolDefinitions() []map[string]any {
 			},
 		},
 		{
-			"name":        "find_similar_titles",
-			"description": "Find Steam Titles similar to a seed AppID or Title name across Search Channels and Valve's graph.",
-			"inputSchema": map[string]any{
+			Name:        "find_similar_titles",
+			Cost:        CostForTool("find_similar_titles"),
+			Description: "Find Steam Titles similar to a seed AppID or Title name across Search Channels and Valve's graph.",
+			InputSchema: map[string]any{
 				"type":     "object",
 				"required": []string{"appid_or_title"},
 				"properties": map[string]any{
@@ -882,9 +1091,10 @@ func toolDefinitions() []map[string]any {
 			},
 		},
 		{
-			"name":        "get_title_details",
-			"description": "Retrieve full Signals for a Steam Title: metadata, tags, EN/KO/negative reviews, achievements, patch notes.",
-			"inputSchema": map[string]any{
+			Name:        "get_title_details",
+			Cost:        CostForTool("get_title_details"),
+			Description: "Retrieve full Signals for a Steam Title: metadata, tags, EN/KO/negative reviews, achievements, patch notes.",
+			InputSchema: map[string]any{
 				"type":     "object",
 				"required": []string{"appid"},
 				"properties": map[string]any{
@@ -893,9 +1103,10 @@ func toolDefinitions() []map[string]any {
 			},
 		},
 		{
-			"name":        "inspect_title_visuals",
-			"description": "Return verified Steam CDN screenshot/GIF/header URLs and the Steam store link for a title. If your client environment can fetch/view image URLs directly, open them to inspect art style and UI.",
-			"inputSchema": map[string]any{
+			Name:        "inspect_title_visuals",
+			Cost:        CostForTool("inspect_title_visuals"),
+			Description: "Return verified Steam CDN screenshot/GIF/header URLs and the Steam store link for a title. If your client environment can fetch/view image URLs directly, open them to inspect art style and UI.",
+			InputSchema: map[string]any{
 				"type":     "object",
 				"required": []string{"appid"},
 				"properties": map[string]any{
@@ -905,12 +1116,26 @@ func toolDefinitions() []map[string]any {
 			},
 		},
 		{
-			"name":        "get_catalog_stats",
-			"description": "Return Steam catalog coverage across Signals, Search Channels, and worker telemetry.",
-			"inputSchema": map[string]any{
+			Name:        "get_catalog_stats",
+			Cost:        CostForTool("get_catalog_stats"),
+			Description: "Return Steam catalog coverage across Signals, Search Channels, and worker telemetry.",
+			InputSchema: map[string]any{
 				"type":       "object",
 				"properties": map[string]any{},
 			},
 		},
 	}
+
+	raw, err := json.Marshal(map[string]any{"tools": canonicalTools})
+	if err != nil {
+		panic("failed to pre-marshal MCP tool definitions: " + err.Error())
+	}
+	cachedToolsListResult = json.RawMessage(raw)
+}
+
+// ToolDescriptors returns the canonical ordered list of published MCP tools.
+func ToolDescriptors() []ToolDescriptor {
+	out := make([]ToolDescriptor, len(canonicalTools))
+	copy(out, canonicalTools)
+	return out
 }

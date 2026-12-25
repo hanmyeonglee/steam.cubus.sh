@@ -96,6 +96,9 @@ func TestLoadValidationErrors(t *testing.T) {
 		{"audio duration > 60", map[string]string{"AUDIO_MAX_DURATION_SECONDS": "61"}},
 		{"NaN seconds", map[string]string{"CRAWLER_POLL_INTERVAL_SECONDS": "NaN"}},
 		{"Inf seconds", map[string]string{"GPU_WORKER_TIMEOUT_SECONDS": "+Inf"}},
+		{"anonymous with bearer token", map[string]string{"MCP_ALLOW_ANONYMOUS": "true", "MCP_BEARER_TOKEN": "some-static-bearer-token"}},
+		{"non-loopback http public base url with auth", map[string]string{"PUBLIC_BASE_URL": "http://steam.cubus.sh", "MCP_ALLOW_ANONYMOUS": "false"}},
+		{"active refresh days > inactive refresh days", map[string]string{"CRAWLER_ACTIVE_REFRESH_DAYS": "100", "CRAWLER_INACTIVE_REFRESH_DAYS": "30"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -103,5 +106,16 @@ func TestLoadValidationErrors(t *testing.T) {
 				t.Fatalf("expected error for %s", tc.name)
 			}
 		})
+	}
+
+	// Loopback HTTP with auth enabled and non-loopback HTTP with anonymous mode are allowed.
+	for _, env := range []map[string]string{
+		{"PUBLIC_BASE_URL": "http://localhost:8000", "MCP_ALLOW_ANONYMOUS": "false"},
+		{"PUBLIC_BASE_URL": "http://[::1]:8000", "MCP_ALLOW_ANONYMOUS": "false"},
+		{"PUBLIC_BASE_URL": "http://steam.cubus.sh", "MCP_ALLOW_ANONYMOUS": "true"},
+	} {
+		if _, err := Load(mapEnv(env)); err != nil {
+			t.Fatalf("expected valid config for %v, got %v", env, err)
+		}
 	}
 }

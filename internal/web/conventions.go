@@ -91,10 +91,22 @@ func registerConventionRoutes(
 	readLimiter *BoundedIPRateLimiter,
 	enforceLimit func(http.ResponseWriter, *http.Request, *BoundedIPRateLimiter) bool,
 ) {
+	burst := mcp.DefaultGlobalBurst
+	refill := mcp.DefaultGlobalRatePerSec
+	if deps.MCPHealthStatus != nil {
+		rl := deps.MCPHealthStatus().RateLimit
+		if rl.Capacity > 0 {
+			burst = rl.Capacity
+		}
+		if rl.RefillPerSec > 0 {
+			refill = rl.RefillPerSec
+		}
+	}
+
 	robotsBody := buildRobotsTxt(baseURL)
 	sitemapBody := buildSitemapXML(baseURL)
 	llmsBody := buildLLMsTxt(baseURL, deps.AllowAnonymous)
-	llmsFullBody := buildLLMsFullTxt(baseURL, deps.AllowAnonymous)
+	llmsFullBody := buildLLMsFullTxt(baseURL, deps.AllowAnonymous, burst, refill)
 	securityBody := buildSecurityTxt(baseURL)
 	manifestBody := buildWebManifest()
 	humansBody := buildHumansTxt()
@@ -185,6 +197,11 @@ func buildLLMsTxt(baseURL string, allowAnonymous bool) []byte {
 		authSummary = "Public anonymous read-only access (no authentication required)"
 	}
 
+	var toolLines strings.Builder
+	for _, t := range mcp.ToolDescriptors() {
+		fmt.Fprintf(&toolLines, "- `%s` (cost: %d): %s\n", t.Name, t.Cost, t.Description)
+	}
+
 	return []byte(fmt.Sprintf(`# STEAMCP
 
 > Read-only Model Context Protocol (MCP) server for multimodal Steam catalog discovery over Streamable HTTP.
@@ -199,12 +216,7 @@ STEAMCP indexes Steam titles across full-text search, multilingual text embeddin
 
 ## MCP Tools
 
-- `+"`search_titles`"+` (cost: %d): Hybrid text, visual, audio, full-text, and structured filter search. Combine `+"`text_query`"+` with filters, add `+"`visual_query`"+` for art style/atmosphere, and include `+"`audio_query`"+` only when music or sound mood is explicitly requested.
-- `+"`find_similar_titles`"+` (cost: %d): Find lookalikes from a seed AppID or title name across text/visual/audio channels and Valve's related-app graph. Prefer this when the user names a reference game.
-- `+"`get_title_details`"+` (cost: %d): Retrieve full metadata, tags, English/Korean/negative reviews, achievements, and patch notes for an AppID. Use to verify top candidates before recommending.
-- `+"`inspect_title_visuals`"+` (cost: %d): Return verified Steam CDN screenshot, GIF, and header URLs plus the Steam store link so vision-capable clients can inspect art style and UI.
-- `+"`get_catalog_stats`"+` (cost: %d): Return live catalog coverage across signals, embedding channels, and background crawler/embedder status.
-
+%s
 ## Documentation & Discovery
 
 - [Full Reference](%s/llms-full.txt): MCP JSON-RPC 2.0 examples, search channels, filter fields, and global cost-based rate-limit policy.
@@ -214,25 +226,33 @@ STEAMCP indexes Steam titles across full-text search, multilingual text embeddin
 		baseURL, mcp.ProtocolVersion,
 		authSummary,
 		baseURL,
-		mcp.CostForTool("search_titles"),
-		mcp.CostForTool("find_similar_titles"),
-		mcp.CostForTool("get_title_details"),
-		mcp.CostForTool("inspect_title_visuals"),
-		mcp.CostForTool("get_catalog_stats"),
+		toolLines.String(),
 		baseURL,
 		baseURL,
 		baseURL,
 	))
 }
 
-func buildLLMsFullTxt(baseURL string, allowAnonymous bool) []byte {
+func buildLLMsFullTxt(baseURL string, allowAnonymous bool, burst int, refillPerSec float64) []byte {
 	authSection := fmt.Sprintf(`- Mode: `+"`oauth2`"+` (OAuth 2.1 with `+"`steam:read`"+` scope, or static Bearer token)
 - Protected Resource Metadata: `+"`%s/.well-known/oauth-protected-resource`"+`
 - Authorization Server Metadata: `+"`%s/.well-known/oauth-authorization-server`"+`
 - Include `+"`Authorization: Bearer <token>`"+` on `+"`POST %s/mcp`"+``, baseURL, baseURL, baseURL)
 	if allowAnonymous {
-		authSection = fmt.Sprintf(`- Mode: `+"`public`"+` (anonymous read-only access enabled; no `+"`Authorization`"+` header required)
-- OAuth 2.1 and login routes are disabled in public mode`)
+		authSection = `- Mode: ` + "`public`" + ` (anonymous read-only access enabled; no ` + "`Authorization`" + ` header required)
+- OAuth 2.1 and login routes are disabled in public mode`
+	}
+
+	tools := mcp.ToolDescriptors()
+	var numberedTools strings.Builder
+	var costLines strings.Builder
+	for i, t := range tools {
+		fmt.Fprintf(&numberedTools, "%d. `%s` (cost: %d): %s\n", i+1, t.Name, t.Cost, t.Description)
+		unit := "tokens"
+		if t.Cost == 1 {
+			unit = "token"
+		}
+		fmt.Fprintf(&costLines, "  - `%s`: %d %s\n", t.Name, t.Cost, unit)
 	}
 
 	return []byte(fmt.Sprintf(`# STEAMCP — Full MCP Reference
@@ -246,7 +266,7 @@ func buildLLMsFullTxt(baseURL string, allowAnonymous bool) []byte {
 - Protocol Version: `+"`%s`"+`
 - Server Info: `+"`%s`"+` (`+"`STEAMCP`"+`) v%s
 - Max Request Body: 1 MiB (`+"`%d`"+` bytes)
-- Max Batch Size: 20 JSON-RPC requests per array
+- Max Batch Size: %d JSON-RPC requests per array
 - Health Endpoint: `+"`%s/api/v1/health`"+`
 - Server Card: `+"`%s/.well-known/mcp/server-card.json`"+`
 
@@ -335,12 +355,7 @@ All requests target `+"`POST %s/mcp`"+` with `+"`Content-Type: application/json`
 
 ## MCP Tools
 
-1. `+"`search_titles`"+` (cost: %d): Hybrid multimodal + FTS + structured filter search.
-2. `+"`find_similar_titles`"+` (cost: %d): Seed-based lookalike search by `+"`appid_or_title`"+`, optional `+"`channels`"+` (`+"`[\"text\",\"visual\",\"audio\"]`"+`), `+"`include_valve_graph`"+` (default `+"`true`"+`), and `+"`limit`"+`.
-3. `+"`get_title_details`"+` (cost: %d): Full signals for `+"`appid`"+` (metadata, tags, EN/KO/negative reviews, achievements, patch notes).
-4. `+"`inspect_title_visuals`"+` (cost: %d): Verified Steam CDN screenshot/GIF/header URLs and store link for `+"`appid`"+` (`+"`max_images`"+` 1..%d, default 4).
-5. `+"`get_catalog_stats`"+` (cost: %d): Live catalog coverage and crawler/embedder status (no arguments).
-
+%s
 ## Filter Fields (`+"`search_titles`"+`)
 
 - `+"`tags`"+` (string[]): Required Steam user tags.
@@ -362,14 +377,9 @@ All requests target `+"`POST %s/mcp`"+` with `+"`Content-Type: application/json`
 ## Global Cost-Based Rate Limit Policy
 
 - Scope: Single global token bucket shared across all `+"`/mcp`"+` callers (no per-IP MCP limit).
-- Default Budget: burst capacity %d tokens, steady refill %.0f tokens/second.
+- Budget: burst capacity %d tokens, steady refill %.0f tokens/second.
 - Per-Request Costs:
-  - `+"`search_titles`"+`: %d tokens
-  - `+"`find_similar_titles`"+`: %d tokens
-  - `+"`get_title_details`"+`: %d token
-  - `+"`inspect_title_visuals`"+`: %d token
-  - `+"`get_catalog_stats`"+`: %d token
-  - Protocol methods (`+"`initialize`"+`, `+"`ping`"+`, `+"`tools/list`"+`): 1 token
+%s  - Protocol methods (`+"`initialize`"+`, `+"`ping`"+`, `+"`tools/list`"+`): 1 token
   - JSON-RPC batches charge the sum of each request's cost upfront.
 - Throttling: When the shared budget is exhausted, `+"`/mcp`"+` responds with HTTP `+"`429 Too Many Requests`"+` and a `+"`Retry-After`"+` header (seconds). Back off and retry.
 - Live Telemetry: Inspect remaining tokens, load state (`+"`healthy`"+`, `+"`busy`"+`, `+"`saturated`"+`), and tool costs at `+"`GET %s/api/v1/health`"+`.
@@ -379,24 +389,17 @@ All requests target `+"`POST %s/mcp`"+` with `+"`Content-Type: application/json`
 		mcp.ProtocolVersion,
 		mcp.ServerName, mcp.ServerVersion,
 		mcp.MaxMCPRequestBodyBytes,
+		mcp.MaxBatchSize,
 		baseURL,
 		baseURL,
 		authSection,
 		baseURL,
 		mcp.ProtocolVersion,
 		mcp.MaxQueryChars, mcp.MaxQueryChars, mcp.MaxQueryChars,
-		mcp.CostForTool("search_titles"),
-		mcp.CostForTool("find_similar_titles"),
-		mcp.CostForTool("get_title_details"),
-		mcp.CostForTool("inspect_title_visuals"), mcp.MaxVisualImages,
-		mcp.CostForTool("get_catalog_stats"),
+		numberedTools.String(),
 		search.MaxSearchLimit, search.MaxSearchOffset,
-		mcp.DefaultGlobalBurst, mcp.DefaultGlobalRatePerSec,
-		mcp.CostForTool("search_titles"),
-		mcp.CostForTool("find_similar_titles"),
-		mcp.CostForTool("get_title_details"),
-		mcp.CostForTool("inspect_title_visuals"),
-		mcp.CostForTool("get_catalog_stats"),
+		burst, refillPerSec,
+		costLines.String(),
 		baseURL,
 	))
 }
@@ -452,6 +455,16 @@ func buildMCPServerCard(baseURL string, allowAnonymous bool) []byte {
 		authCard = mcpServerCardAuth{Mode: "public"}
 	}
 
+	descs := mcp.ToolDescriptors()
+	cardTools := make([]mcpServerCardTool, 0, len(descs))
+	for _, t := range descs {
+		cardTools = append(cardTools, mcpServerCardTool{
+			Name:        t.Name,
+			Cost:        t.Cost,
+			Description: t.Description,
+		})
+	}
+
 	card := mcpServerCard{
 		ServerInfo: mcpServerCardInfo{
 			Name:       mcp.ServerName,
@@ -464,34 +477,8 @@ func buildMCPServerCard(baseURL string, allowAnonymous bool) []byte {
 			Type: "streamable-http",
 			URL:  baseURL + "/mcp",
 		},
-		Authentication: authCard,
-		Tools: []mcpServerCardTool{
-			{
-				Name:        "search_titles",
-				Cost:        mcp.CostForTool("search_titles"),
-				Description: "Hybrid 3-channel (text, visual, audio) + FTS + structured filter search across Steam titles.",
-			},
-			{
-				Name:        "find_similar_titles",
-				Cost:        mcp.CostForTool("find_similar_titles"),
-				Description: "Find Steam titles similar to a seed AppID or title name across multimodal channels and Valve's graph.",
-			},
-			{
-				Name:        "get_title_details",
-				Cost:        mcp.CostForTool("get_title_details"),
-				Description: "Retrieve metadata, tags, EN/KO/negative reviews, achievements, and patch notes for a Steam title.",
-			},
-			{
-				Name:        "inspect_title_visuals",
-				Cost:        mcp.CostForTool("inspect_title_visuals"),
-				Description: "Return verified Steam CDN screenshot, GIF, and header URLs plus the store link for a title.",
-			},
-			{
-				Name:        "get_catalog_stats",
-				Cost:        mcp.CostForTool("get_catalog_stats"),
-				Description: "Return Steam catalog coverage across signals, search channels, and worker telemetry.",
-			},
-		},
+		Authentication:   authCard,
+		Tools:            cardTools,
 		DocumentationURL: baseURL + "/llms.txt",
 		HealthURL:        baseURL + "/api/v1/health",
 	}

@@ -6,6 +6,7 @@ import (
 	"log/slog"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"steam.cubus.sh/internal/config"
 )
@@ -16,6 +17,18 @@ const (
 	VisualEmbeddingDim       = 768
 	AudioEmbeddingDim        = 512
 )
+
+// SchemaMigrationsTableDDL creates the lightweight migration history table.
+const SchemaMigrationsTableDDL = `CREATE TABLE IF NOT EXISTS schema_migrations (
+	version TEXT PRIMARY KEY,
+	applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);`
+
+// Migration groups one-time idempotent DDL statements under a unique version key.
+type Migration struct {
+	Version    string
+	Statements []string
+}
 
 // ExtensionStatements installs required PostgreSQL extensions.
 var ExtensionStatements = []string{
@@ -67,7 +80,6 @@ var SchemaStatements = []string{
 	`CREATE INDEX IF NOT EXISTS idx_titles_fts ON titles USING GIN (fts);`,
 	`CREATE INDEX IF NOT EXISTS idx_titles_name_trgm ON titles USING GIN (name gin_trgm_ops);`,
 	`CREATE INDEX IF NOT EXISTS idx_titles_name_ko_trgm ON titles USING GIN (name_ko gin_trgm_ops);`,
-	`CREATE INDEX IF NOT EXISTS idx_titles_reviews_total ON titles (reviews_total DESC, appid ASC);`,
 	`CREATE INDEX IF NOT EXISTS idx_titles_default_sort ON titles (reviews_total DESC, review_positive_pct DESC NULLS LAST, appid ASC);`,
 	`CREATE INDEX IF NOT EXISTS idx_titles_release_date ON titles (release_date DESC NULLS LAST);`,
 	`CREATE INDEX IF NOT EXISTS idx_titles_price_cents ON titles (price_cents NULLS LAST);`,
@@ -162,7 +174,6 @@ var SchemaStatements = []string{
 		updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
 		UNIQUE (appid, frame_kind, frame_url, frame_index)
 	);`, VisualEmbeddingDim),
-	`CREATE INDEX IF NOT EXISTS idx_title_embeddings_visual_appid ON title_embeddings_visual (appid);`,
 	`CREATE INDEX IF NOT EXISTS idx_title_embeddings_visual_hnsw
 		ON title_embeddings_visual
 		USING hnsw (embedding halfvec_cosine_ops);`,
@@ -283,28 +294,92 @@ var SchemaStatements = []string{
 	`CREATE INDEX IF NOT EXISTS idx_oauth_tokens_client_id ON oauth_tokens (client_id);`,
 }
 
-// RunMigrations applies idempotent extensions, tables, indexes, and singleton defaults inside a transaction.
+// IndexTuningStatements drops redundant indexes and adds missing hot-path / reaping indexes.
+var IndexTuningStatements = []string{
+	`DROP INDEX IF EXISTS idx_titles_reviews_total;`,
+	`DROP INDEX IF EXISTS idx_title_embeddings_visual_appid;`,
+	`CREATE INDEX IF NOT EXISTS idx_reviews_appid_votes ON reviews (appid, votes_up DESC, created_at DESC NULLS LAST);`,
+	`CREATE INDEX IF NOT EXISTS idx_crawl_state_refresh_due ON crawl_state (next_refresh_at ASC, appid ASC) WHERE details_synced_at IS NOT NULL AND next_refresh_at IS NOT NULL;`,
+	`CREATE INDEX IF NOT EXISTS idx_oauth_tokens_refresh_exp ON oauth_tokens (refresh_expires_at);`,
+	`CREATE INDEX IF NOT EXISTS idx_oauth_auth_codes_user_id ON oauth_auth_codes (user_id);`,
+	`CREATE INDEX IF NOT EXISTS idx_oauth_auth_codes_client_id ON oauth_auth_codes (client_id);`,
+	`CREATE INDEX IF NOT EXISTS idx_oauth_clients_reap ON oauth_clients (last_used_at, created_at);`,
+}
+
+// Migrations lists versioned one-time migrations applied in order and tracked in schema_migrations.
+var Migrations = []Migration{
+	{
+		Version:    "0001_initial_schema",
+		Statements: append(append([]string(nil), ExtensionStatements...), SchemaStatements...),
+	},
+	{
+		Version:    "0002_index_tuning",
+		Statements: IndexTuningStatements,
+	},
+}
+
+type migrationTx interface {
+	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}
+
+func applyMigrations(ctx context.Context, tx migrationTx, migrations []Migration) (int, error) {
+	if _, err := tx.Exec(ctx, SchemaMigrationsTableDDL); err != nil {
+		return 0, fmt.Errorf("create schema_migrations table: %w", err)
+	}
+
+	rows, err := tx.Query(ctx, "SELECT version FROM schema_migrations")
+	if err != nil {
+		return 0, fmt.Errorf("query applied migrations: %w", err)
+	}
+	applied := make(map[string]bool, len(migrations))
+	for rows.Next() {
+		var version string
+		if err := rows.Scan(&version); err != nil {
+			rows.Close()
+			return 0, fmt.Errorf("scan applied migration version: %w", err)
+		}
+		applied[version] = true
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, fmt.Errorf("iterate applied migrations: %w", err)
+	}
+
+	executed := 0
+	for _, m := range migrations {
+		if applied[m.Version] {
+			continue
+		}
+		for _, stmt := range m.Statements {
+			if _, err := tx.Exec(ctx, stmt); err != nil {
+				return executed, fmt.Errorf("execute migration %s DDL: %w", m.Version, err)
+			}
+		}
+		if _, err := tx.Exec(ctx, "INSERT INTO schema_migrations (version) VALUES ($1) ON CONFLICT (version) DO NOTHING", m.Version); err != nil {
+			return executed, fmt.Errorf("record migration %s: %w", m.Version, err)
+		}
+		applied[m.Version] = true
+		executed++
+	}
+	return executed, nil
+}
+
+// RunMigrations applies version-guarded extensions, tables, indexes, and singleton defaults inside a transaction.
 func RunMigrations(ctx context.Context, conn *pgx.Conn, cfg config.Config) error {
 	tx, err := conn.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("begin migration tx: %w", err)
 	}
-	defer func() {
-		_ = tx.Rollback(ctx)
-	}()
+	defer RollbackTx(ctx, tx)
 
 	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", migrationLockKey); err != nil {
 		return fmt.Errorf("acquire migration advisory lock: %w", err)
 	}
-	for _, stmt := range ExtensionStatements {
-		if _, err := tx.Exec(ctx, stmt); err != nil {
-			return fmt.Errorf("execute extension DDL: %w", err)
-		}
-	}
-	for _, stmt := range SchemaStatements {
-		if _, err := tx.Exec(ctx, stmt); err != nil {
-			return fmt.Errorf("execute schema DDL: %w", err)
-		}
+
+	appliedCount, err := applyMigrations(ctx, tx, Migrations)
+	if err != nil {
+		return err
 	}
 
 	if _, err := tx.Exec(
@@ -322,6 +397,6 @@ func RunMigrations(ctx context.Context, conn *pgx.Conn, cfg config.Config) error
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("commit migrations: %w", err)
 	}
-	slog.Info("PostgreSQL + pgvector schema migrations applied cleanly")
+	slog.Info("PostgreSQL + pgvector schema migrations applied cleanly", "applied", appliedCount)
 	return nil
 }

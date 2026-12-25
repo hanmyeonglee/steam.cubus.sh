@@ -101,6 +101,34 @@ func (l *GlobalCostLimiter) refillLocked(now time.Time) {
 	}
 }
 
+// Capacity returns the maximum burst capacity of the global bucket.
+func (l *GlobalCostLimiter) Capacity() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return int(l.capacity)
+}
+
+// PeekAvailable returns the current whole-token budget without consuming tokens.
+func (l *GlobalCostLimiter) PeekAvailable() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.refillLocked(l.nowFn())
+	return int(math.Floor(l.tokens))
+}
+
+// RejectIfSaturated atomically rejects if fewer than 1 token is available without draining when >= 1.
+func (l *GlobalCostLimiter) RejectIfSaturated() (bool, int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.refillLocked(l.nowFn())
+	if l.tokens >= 1.0 {
+		return false, 0
+	}
+	l.totalRejected++
+	deficit := 1.0 - l.tokens
+	return true, max(1, int(math.Ceil(deficit/l.refillPerSec)))
+}
+
 // Allow attempts to consume cost units from the global bucket, returning (allowed, retryAfterSeconds).
 func (l *GlobalCostLimiter) Allow(cost int) (bool, int) {
 	if cost < 1 {

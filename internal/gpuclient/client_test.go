@@ -1,15 +1,18 @@
 package gpuclient
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func makeVec(dim int, val float32) []float32 {
@@ -118,6 +121,7 @@ func TestClientEndpointsAndBackoff(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewClient failed: %v", err)
 	}
+	c.highPriorityCooldown = 0 // disable cooldown in this endpoint smoke test
 
 	tVecs, err := c.EmbedText(ctx, []string{"cozy pixel roguelike"}, PriorityHigh)
 	if err != nil || len(tVecs) != 1 || len(tVecs[0]) != TextEmbeddingDim {
@@ -196,5 +200,162 @@ func TestClientTextBodyBudgetAudioCapAndRetryAfterOverflow(t *testing.T) {
 	oversizedPCM := make([]byte, MaxAudioBytes+4)
 	if _, err := c.EmbedAudio(context.Background(), [][]byte{oversizedPCM}, CLAPSampleRate, PriorityLow); err == nil {
 		t.Fatal("expected error for >60s audio waveform")
+	}
+}
+
+func TestHighPriorityCapAndFastBackoff(t *testing.T) {
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte("busy"))
+	}))
+	defer srv.Close()
+
+	var sleeps []time.Duration
+	c, err := NewClient(srv.URL, 5*time.Second,
+		WithHTTPClient(srv.Client()),
+		WithRetryConfig(4, func(_ context.Context, d time.Duration) error {
+			sleeps = append(sleeps, d)
+			return nil
+		}, func() time.Duration { return 0 }),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = c.EmbedText(context.Background(), []string{"cozy"}, PriorityHigh)
+	if !errors.Is(err, ErrGPUWorkerUnavailable) {
+		t.Fatalf("expected ErrGPUWorkerUnavailable, got %v", err)
+	}
+	if attempts.Load() != highPriorityMaxAttempts {
+		t.Fatalf("expected PriorityHigh capped to %d attempts, got %d", highPriorityMaxAttempts, attempts.Load())
+	}
+	if len(sleeps) != 1 || sleeps[0] != highPriorityBackoff {
+		t.Fatalf("expected single 250ms backoff for PriorityHigh, got %v", sleeps)
+	}
+}
+
+func TestPriorityLowWaitsForHighPriorityAndCooldown(t *testing.T) {
+	highEntered := make(chan struct{})
+	releaseHigh := make(chan struct{})
+	var lowStartedDuringHigh atomic.Bool
+	var highDone atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body embedTextRequest
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body.Priority == PriorityHigh {
+			close(highEntered)
+			<-releaseHigh
+			highDone.Store(true)
+		} else if !highDone.Load() {
+			lowStartedDuringHigh.Store(true)
+		}
+		vecs := make([][]float32, len(body.Texts))
+		for i := range vecs {
+			vecs[i] = makeVec(TextEmbeddingDim, 0.2)
+		}
+		_ = json.NewEncoder(w).Encode(embedResponse{Model: "bge-m3", Dim: TextEmbeddingDim, Vectors: vecs})
+	}))
+	defer srv.Close()
+
+	c, err := NewClient(srv.URL, 5*time.Second, WithHTTPClient(srv.Client()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Use a short cooldown so test runs fast while exercising both activeHigh and cooldown paths.
+	c.highPriorityCooldown = 80 * time.Millisecond
+
+	highErrCh := make(chan error, 1)
+	go func() {
+		_, err := c.EmbedText(context.Background(), []string{"live query"}, PriorityHigh)
+		highErrCh <- err
+	}()
+	select {
+	case <-highEntered:
+	case err := <-highErrCh:
+		t.Fatalf("high-priority EmbedText failed before reaching server: %v", err)
+	}
+
+	// Low-priority call with short ctx cancels cleanly while PriorityHigh is active.
+	shortCtx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	if _, err := c.EmbedText(shortCtx, []string{"bg cancel"}, PriorityLow); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected low-priority call to respect ctx cancellation while waiting, got %v", err)
+	}
+
+	lowDoneCh := make(chan time.Time, 1)
+	go func() {
+		_, err := c.EmbedText(context.Background(), []string{"bg doc"}, PriorityLow)
+		if err != nil {
+			t.Errorf("low-priority EmbedText failed: %v", err)
+		}
+		lowDoneCh <- time.Now()
+	}()
+
+	time.Sleep(25 * time.Millisecond)
+	releasedAt := time.Now()
+	close(releaseHigh)
+
+	if err := <-highErrCh; err != nil {
+		t.Fatalf("high-priority EmbedText failed: %v", err)
+	}
+	lowCompletedAt := <-lowDoneCh
+	if lowStartedDuringHigh.Load() {
+		t.Fatal("PriorityLow request executed while PriorityHigh was active")
+	}
+	if lowCompletedAt.Sub(releasedAt) < 60*time.Millisecond {
+		t.Fatalf("PriorityLow did not wait for high-priority cooldown (delta=%v)", lowCompletedAt.Sub(releasedAt))
+	}
+}
+
+type countReadCloser struct {
+	r    io.Reader
+	read int64
+}
+
+func (c *countReadCloser) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.read += int64(n)
+	return n, err
+}
+func (c *countReadCloser) Close() error { return nil }
+
+type rtFunc func(*http.Request) (*http.Response, error)
+
+func (f rtFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestErrorResponseReadBoundedTo16KiBAndTruncateRunes(t *testing.T) {
+	body := &countReadCloser{r: bytes.NewReader(bytes.Repeat([]byte("E"), 256*1024))}
+	c, err := NewClient("http://gpu-worker:8000", 5*time.Second,
+		WithHTTPClient(&http.Client{
+			Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusBadRequest,
+					Header:     make(http.Header),
+					Body:       body,
+				}, nil
+			}),
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.EmbedText(context.Background(), []string{"hi"}, PriorityHigh); err == nil {
+		t.Fatal("expected error on 400 response")
+	}
+	if body.read != maxErrorResponseBytes {
+		t.Fatalf("expected non-200 read bounded to %d bytes, got %d", maxErrorResponseBytes, body.read)
+	}
+
+	// truncateRunes fast-path and multi-byte safety.
+	if got := truncateRunes("short", 10); got != "short" {
+		t.Fatalf("unexpected fast-path truncate: %q", got)
+	}
+	ko := "할로우나이트실크송"
+	got := truncateRunes(ko, 4)
+	if got != "할로우나" || !utf8.ValidString(got) {
+		t.Fatalf("unexpected UTF-8 rune truncation: %q", got)
 	}
 }

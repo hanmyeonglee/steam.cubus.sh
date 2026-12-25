@@ -3,12 +3,15 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"steam.cubus.sh/internal/auth"
 	"steam.cubus.sh/internal/models"
 	"steam.cubus.sh/internal/search"
 )
@@ -422,12 +425,226 @@ func TestMCPAnonymousModeAndGlobalCostLimiter(t *testing.T) {
 		t.Fatalf("expected 200 for cost-2 call with 4 tokens available, got %d: %s", r5.Code, r5.Body.String())
 	}
 
-	// Batch request sums costs: [find_similar_titles(2), ping(1)] = cost 3 > remaining 2 -> 429.
+	// Batch request sums costs: [find_similar_titles(2), ping(1)] = cost 3 > remaining 2 -> 429 JSON-RPC error.
 	rBatch := callFromIP("198.51.100.4", `[
 		{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"find_similar_titles","arguments":{"appid_or_title":367520}}},
 		{"jsonrpc":"2.0","id":7,"method":"ping"}
 	]`)
-	if rBatch.Code != http.StatusTooManyRequests {
-		t.Fatalf("expected 429 for batch cost 3 with 2 tokens left, got %d", rBatch.Code)
+	if rBatch.Code != http.StatusTooManyRequests || !strings.Contains(rBatch.Body.String(), `"code":-32029`) {
+		t.Fatalf("expected 429 JSON-RPC -32029 for batch cost 3 with 2 tokens left, got %d %s", rBatch.Code, rBatch.Body.String())
+	}
+
+	// Batch whose total cost exceeds burst capacity (6) is rejected with 400 / -32600 instead of 429.
+	rOverCap := callFromIP("198.51.100.5", `[
+		{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"search_titles","arguments":{"text_query":"a"}}},
+		{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"search_titles","arguments":{"text_query":"b"}}}
+	]`)
+	if rOverCap.Code != http.StatusBadRequest || !strings.Contains(rOverCap.Body.String(), `"code":-32600`) {
+		t.Fatalf("expected 400 -32600 for batch cost > capacity, got %d %s", rOverCap.Code, rOverCap.Body.String())
+	}
+}
+
+func TestMCPGetCatalogStatsRedaction(t *testing.T) {
+	appID := int64(730)
+	h, err := NewHandler(Deps{
+		SearchEngine:   &fakeSearchEngine{},
+		AllowAnonymous: true,
+		GetCrawlerStatus: func() models.CrawlerStatus {
+			return models.CrawlerStatus{
+				Running:       true,
+				Phase:         "details",
+				CurrentAppID:  &appID,
+				Total429Count: 15,
+				LastError:     "secret-crawler-internal-error",
+			}
+		},
+		GetEmbedderStatus: func() models.EmbedderStatus {
+			return models.EmbedderStatus{
+				Running:         true,
+				GPUWorkerStatus: "http://gpu-internal:8080",
+				LastError:       "secret-embedder-internal-error",
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_catalog_stats","arguments":{}}}`))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	for _, forbidden := range []string{
+		"secret-crawler-internal-error",
+		"secret-embedder-internal-error",
+		"last_error",
+		"storefront_delay_ms",
+		"runtime_settings",
+		"current_appid",
+		"total_429_count",
+		"error_titles",
+		"gpu_worker_status",
+	} {
+		if strings.Contains(body, forbidden) {
+			t.Fatalf("get_catalog_stats leaked %q: %s", forbidden, body)
+		}
+	}
+
+	// Unknown field on get_catalog_stats is rejected.
+	reqBad := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_catalog_stats","arguments":{"extra":true}}}`))
+	recBad := httptest.NewRecorder()
+	h.ServeHTTP(recBad, reqBad)
+	if recBad.Code != http.StatusOK || !strings.Contains(recBad.Body.String(), `"isError":true`) {
+		t.Fatalf("expected tool error for unknown field on get_catalog_stats, got %d %s", recBad.Code, recBad.Body.String())
+	}
+}
+
+type deadlineCheckingEngine struct {
+	fakeSearchEngine
+	lastRemaining time.Duration
+	searchCalls   atomic.Int32
+}
+
+func (e *deadlineCheckingEngine) SearchTitles(ctx context.Context, p search.SearchParams) (models.SearchResult, error) {
+	e.searchCalls.Add(1)
+	if dl, ok := ctx.Deadline(); ok {
+		e.lastRemaining = time.Until(dl)
+	}
+	return e.fakeSearchEngine.SearchTitles(ctx, p)
+}
+
+func (e *deadlineCheckingEngine) GetTitleDetails(ctx context.Context, appid int64) (*models.TitleDetails, error) {
+	if dl, ok := ctx.Deadline(); ok {
+		e.lastRemaining = time.Until(dl)
+	}
+	return e.fakeSearchEngine.GetTitleDetails(ctx, appid)
+}
+
+type errBodyReader struct{}
+
+func (errBodyReader) Read([]byte) (int, error) { return 0, errors.New("should not read body when saturated") }
+func (errBodyReader) Close() error             { return nil }
+
+func TestMCPHardeningDeadlinesAdmissionAndValidation(t *testing.T) {
+	// 1. Per-tool deadlines (25s for search, 10s for lookup) and batch ctx.Err() check.
+	eng := &deadlineCheckingEngine{}
+	h, err := NewHandler(Deps{SearchEngine: eng, AllowAnonymous: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	recS := httptest.NewRecorder()
+	h.ServeHTTP(recS, httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_titles","arguments":{"text_query":"hades"}}}`)))
+	if recS.Code != http.StatusOK || eng.lastRemaining <= 0 || eng.lastRemaining > SearchToolTimeout+time.Second {
+		t.Fatalf("expected search_titles deadline <= %v, got %v", SearchToolTimeout, eng.lastRemaining)
+	}
+
+	recD := httptest.NewRecorder()
+	h.ServeHTTP(recD, httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_title_details","arguments":{"appid":367520}}}`)))
+	if recD.Code != http.StatusOK || eng.lastRemaining <= 0 || eng.lastRemaining > LookupToolTimeout+time.Second {
+		t.Fatalf("expected get_title_details deadline <= %v, got %v", LookupToolTimeout, eng.lastRemaining)
+	}
+
+	// Pre-canceled batch context returns clean JSON-RPC error without executing tools.
+	eng.searchCalls.Store(0)
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	batchReq := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`[{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"search_titles","arguments":{"text_query":"hades"}}}]`)).WithContext(canceledCtx)
+	recBatch := httptest.NewRecorder()
+	h.ServeHTTP(recBatch, batchReq)
+	if recBatch.Code != http.StatusOK || !strings.Contains(recBatch.Body.String(), `"code":-32000`) || eng.searchCalls.Load() != 0 {
+		t.Fatalf("expected canceled batch JSON-RPC -32000 with 0 tool calls, got %d calls=%d body=%s", recBatch.Code, eng.searchCalls.Load(), recBatch.Body.String())
+	}
+
+	// 2. Pre-read admission sheds saturated bursts BEFORE reading request body.
+	now := time.Now()
+	satLim := NewGlobalCostLimiter(1.0, 1, func() time.Time { return now })
+	satLim.Allow(1) // drain to 0
+	if satLim.PeekAvailable() != 0 {
+		t.Fatalf("expected PeekAvailable=0, got %d", satLim.PeekAvailable())
+	}
+	hSat, _ := NewHandler(Deps{SearchEngine: eng, AllowAnonymous: true, GlobalLimiter: satLim})
+	satReq := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+	satReq.Body = errBodyReader{}
+	recSat := httptest.NewRecorder()
+	hSat.ServeHTTP(recSat, satReq)
+	if recSat.Code != http.StatusTooManyRequests || !strings.Contains(recSat.Body.String(), `"code":-32029`) {
+		t.Fatalf("expected pre-read 429 -32029 without reading body, got %d %s", recSat.Code, recSat.Body.String())
+	}
+
+	// 3. Per-IP unauth-failure limiter blocks bogus Bearer floods before calling OAuthVerifier.
+	var verifyCalls atomic.Int32
+	hAuth, err := NewHandler(Deps{
+		SearchEngine:  eng,
+		UnauthLimiter: auth.NewLimiter(2, 2),
+		OAuthVerifier: func(context.Context, string) (bool, error) {
+			verifyCalls.Add(1)
+			return false, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 4; i++ {
+		r := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
+		r.RemoteAddr = "198.51.100.77:5555"
+		r.Header.Set("Authorization", "Bearer bogus-token")
+		w := httptest.NewRecorder()
+		hAuth.ServeHTTP(w, r)
+		if i < 2 && w.Code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d expected 401, got %d", i, w.Code)
+		}
+		if i >= 2 && w.Code != http.StatusTooManyRequests {
+			t.Fatalf("attempt %d expected 429 throttle, got %d", i, w.Code)
+		}
+	}
+	if verifyCalls.Load() != 2 {
+		t.Fatalf("expected OAuthVerifier called at most 2 times before throttling, got %d", verifyCalls.Load())
+	}
+
+	// 4. Input validation: channels enum/cap, NUL bytes, JSON decode sanitization, reflected name truncation.
+	for _, tc := range []struct {
+		name string
+		body string
+		want string
+	}{
+		{"invalid channel", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"find_similar_titles","arguments":{"appid_or_title":367520,"channels":["text","bogus"]}}}`, `"isError":true`},
+		{"too many channels", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"find_similar_titles","arguments":{"appid_or_title":367520,"channels":["text","visual","audio","text"]}}}`, `"isError":true`},
+		{"nul in text_query", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_titles","arguments":{"text_query":"hello\u0000world"}}}`, `"isError":true`},
+		{"nul in appid_or_title", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"find_similar_titles","arguments":{"appid_or_title":"Hollow\u0000Knight"}}}`, `"isError":true`},
+		{"bad field type sanitized", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_titles","arguments":{"text_query":12345}}}`, `malformed JSON or invalid field type`},
+	} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(tc.body)))
+		if !strings.Contains(rec.Body.String(), tc.want) {
+			t.Fatalf("case %s: expected %q in %s", tc.name, tc.want, rec.Body.String())
+		}
+		if strings.Contains(rec.Body.String(), "Go struct field") {
+			t.Fatalf("case %s leaked Go struct type in error: %s", tc.name, rec.Body.String())
+		}
+	}
+
+	longName := strings.Repeat("x", 120)
+	recLongM := httptest.NewRecorder()
+	h.ServeHTTP(recLongM, httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"`+longName+`"}`)))
+	if strings.Contains(recLongM.Body.String(), strings.Repeat("x", 65)) {
+		t.Fatalf("expected unknown method name truncated to 64 chars: %s", recLongM.Body.String())
+	}
+	recLongT := httptest.NewRecorder()
+	h.ServeHTTP(recLongT, httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"`+longName+`"}}`)))
+	if strings.Contains(recLongT.Body.String(), strings.Repeat("x", 65)) {
+		t.Fatalf("expected unknown tool name truncated to 64 chars: %s", recLongT.Body.String())
+	}
+
+	// 5. trimQuery fast-path and UTF-8 rune truncation.
+	if got := trimQuery("  hollow knight  "); got != "hollow knight" {
+		t.Fatalf("unexpected trimQuery fast-path: %q", got)
+	}
+	longKR := strings.Repeat("가", MaxQueryChars+25)
+	if got := trimQuery(longKR); len([]rune(got)) != MaxQueryChars {
+		t.Fatalf("expected %d runes from trimQuery, got %d", MaxQueryChars, len([]rune(got)))
 	}
 }

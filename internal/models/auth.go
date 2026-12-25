@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"regexp"
 	"slices"
 	"strings"
@@ -32,7 +33,7 @@ var (
 )
 
 // User represents an independent steam.cubus.sh MCP/OAuth user account.
-// PasswordHash is intentionally omitted from JSON serialization.
+// PasswordHash is intentionally omitted from JSON serialization and logs.
 type User struct {
 	ID           string    `json:"id"`
 	Username     string    `json:"username"`
@@ -42,13 +43,43 @@ type User struct {
 	UpdatedAt    time.Time `json:"updated_at"`
 }
 
+func (u User) String() string {
+	return fmt.Sprintf("User{ID=%q Username=%q Status=%q PasswordHash=%s}", u.ID, u.Username, u.Status, redactString(u.PasswordHash))
+}
+
+func (u User) GoString() string { return u.String() }
+
+func (u User) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.String("id", u.ID),
+		slog.String("username", u.Username),
+		slog.String("status", u.Status),
+		slog.String("password_hash", redactString(u.PasswordHash)),
+	)
+}
+
 // UserSession represents a browser login session stored in user_sessions.
 type UserSession struct {
-	TokenHash []byte
-	UserID    string
-	CSRFToken string
-	ExpiresAt time.Time
-	CreatedAt time.Time
+	TokenHash []byte    `json:"-"`
+	UserID    string    `json:"user_id"`
+	CSRFToken string    `json:"-"`
+	ExpiresAt time.Time `json:"expires_at"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+func (s UserSession) String() string {
+	return fmt.Sprintf("UserSession{UserID=%q TokenHash=%s CSRFToken=%s ExpiresAt=%s}", s.UserID, redactBytes(s.TokenHash), redactString(s.CSRFToken), s.ExpiresAt.Format(time.RFC3339))
+}
+
+func (s UserSession) GoString() string { return s.String() }
+
+func (s UserSession) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.String("user_id", s.UserID),
+		slog.String("token_hash", redactBytes(s.TokenHash)),
+		slog.String("csrf_token", redactString(s.CSRFToken)),
+		slog.Time("expires_at", s.ExpiresAt),
+	)
 }
 
 // OAuthClient represents a dynamically registered RFC 7591 OAuth 2.1 client.
@@ -65,36 +96,82 @@ type OAuthClient struct {
 
 // OAuthAuthCode represents a single-use PKCE authorization code.
 type OAuthAuthCode struct {
-	CodeHash            []byte
-	FamilyID            string
-	ClientID            string
-	UserID              string
-	RedirectURI         string
-	Scope               string
-	Resource            string
-	CodeChallenge       string
-	CodeChallengeMethod string
-	ExpiresAt           time.Time
-	UsedAt              *time.Time
-	ReplayedAt          *time.Time
-	CreatedAt           time.Time
+	CodeHash            []byte     `json:"-"`
+	FamilyID            string     `json:"family_id"`
+	ClientID            string     `json:"client_id"`
+	UserID              string     `json:"user_id"`
+	RedirectURI         string     `json:"redirect_uri"`
+	Scope               string     `json:"scope"`
+	Resource            string     `json:"resource"`
+	CodeChallenge       string     `json:"code_challenge"`
+	CodeChallengeMethod string     `json:"code_challenge_method"`
+	ExpiresAt           time.Time  `json:"expires_at"`
+	UsedAt              *time.Time `json:"used_at,omitempty"`
+	ReplayedAt          *time.Time `json:"replayed_at,omitempty"`
+	CreatedAt           time.Time  `json:"created_at"`
+}
+
+func (c OAuthAuthCode) String() string {
+	return fmt.Sprintf("OAuthAuthCode{FamilyID=%q ClientID=%q UserID=%q CodeHash=%s}", c.FamilyID, c.ClientID, c.UserID, redactBytes(c.CodeHash))
+}
+
+func (c OAuthAuthCode) GoString() string { return c.String() }
+
+func (c OAuthAuthCode) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.String("family_id", c.FamilyID),
+		slog.String("client_id", c.ClientID),
+		slog.String("user_id", c.UserID),
+		slog.String("code_hash", redactBytes(c.CodeHash)),
+	)
 }
 
 // OAuthToken represents an OAuth 2.1 access/refresh token pair belonging to a rotation family.
 type OAuthToken struct {
-	ID               string
-	FamilyID         string
-	AccessTokenHash  []byte
-	RefreshTokenHash []byte
-	ClientID         string
-	UserID           string
-	Scope            string
-	Resource         string
-	AccessExpiresAt  time.Time
-	RefreshExpiresAt *time.Time
-	RotatedAt        *time.Time
-	RevokedAt        *time.Time
-	CreatedAt        time.Time
+	ID               string     `json:"id"`
+	FamilyID         string     `json:"family_id"`
+	AccessTokenHash  []byte     `json:"-"`
+	RefreshTokenHash []byte     `json:"-"`
+	ClientID         string     `json:"client_id"`
+	UserID           string     `json:"user_id"`
+	Scope            string     `json:"scope"`
+	Resource         string     `json:"resource"`
+	AccessExpiresAt  time.Time  `json:"access_expires_at"`
+	RefreshExpiresAt *time.Time `json:"refresh_expires_at,omitempty"`
+	RotatedAt        *time.Time `json:"rotated_at,omitempty"`
+	RevokedAt        *time.Time `json:"revoked_at,omitempty"`
+	CreatedAt        time.Time  `json:"created_at"`
+}
+
+func (t OAuthToken) String() string {
+	return fmt.Sprintf("OAuthToken{ID=%q FamilyID=%q ClientID=%q UserID=%q AccessTokenHash=%s RefreshTokenHash=%s}", t.ID, t.FamilyID, t.ClientID, t.UserID, redactBytes(t.AccessTokenHash), redactBytes(t.RefreshTokenHash))
+}
+
+func (t OAuthToken) GoString() string { return t.String() }
+
+func (t OAuthToken) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.String("id", t.ID),
+		slog.String("family_id", t.FamilyID),
+		slog.String("client_id", t.ClientID),
+		slog.String("user_id", t.UserID),
+		slog.String("access_token_hash", redactBytes(t.AccessTokenHash)),
+		slog.String("refresh_token_hash", redactBytes(t.RefreshTokenHash)),
+	)
+}
+
+func redactString(v string) string {
+	if v == "" {
+		return "<unset>"
+	}
+	return "[redacted]"
+}
+
+func redactBytes(v []byte) string {
+	if len(v) == 0 {
+		return "<unset>"
+	}
+	return "[redacted]"
 }
 
 // NormalizeUsername trims, lowercases, and validates an account username.

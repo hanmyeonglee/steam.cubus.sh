@@ -11,6 +11,8 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -167,14 +169,17 @@ func TestPublicEndpointsCSPAndRedaction(t *testing.T) {
 		t.Fatalf("expected 503 when DB down, got %d", recDown.Code)
 	}
 
-	// /api/v1/stats redacts crawler/embedder last_error.
+	// /api/v1/stats returns redacted PublicCatalogStats DTO.
 	recS := httptest.NewRecorder()
 	h.ServeHTTP(recS, httptest.NewRequest(http.MethodGet, "/api/v1/stats", nil))
 	if recS.Code != http.StatusOK {
 		t.Fatalf("expected 200 /api/v1/stats, got %d", recS.Code)
 	}
-	if strings.Contains(recS.Body.String(), "secret") {
-		t.Fatalf("internal error leaked on public /api/v1/stats: %s", recS.Body.String())
+	statsBody := recS.Body.String()
+	for _, forbidden := range []string{"secret", "last_error", "storefront_delay_ms", "runtime_settings", "current_appid", "total_429_count", "error_titles", "gpu_worker_status"} {
+		if strings.Contains(statsBody, forbidden) {
+			t.Fatalf("internal field %q leaked on public /api/v1/stats: %s", forbidden, statsBody)
+		}
 	}
 
 	// Public web search APIs are removed (all search goes through /mcp).
@@ -217,19 +222,38 @@ func TestBoundedRateLimiterAndProxyIP(t *testing.T) {
 		t.Fatalf("limiter size exceeded bound: %d", lim.Size())
 	}
 
-	// Trusted proxy honors rightmost XFF, untrusted peer ignores XFF.
+	// Trusted proxy honors X-Real-IP and ignores X-Forwarded-For.
 	reqProxy := httptest.NewRequest(http.MethodGet, "/", nil)
 	reqProxy.RemoteAddr = "172.18.0.2:1234"
+	reqProxy.Header.Set("X-Real-IP", "203.0.113.42")
 	reqProxy.Header.Set("X-Forwarded-For", "9.9.9.9, 8.8.8.8")
-	if ip := ExtractClientIP(reqProxy, true); ip != "8.8.8.8" {
-		t.Fatalf("expected rightmost XFF 8.8.8.8, got %q", ip)
+	if ip := ExtractClientIP(reqProxy, true); ip != "203.0.113.42" {
+		t.Fatalf("expected X-Real-IP 203.0.113.42, got %q", ip)
 	}
 
+	reqProxyXFFOnly := httptest.NewRequest(http.MethodGet, "/", nil)
+	reqProxyXFFOnly.RemoteAddr = "172.18.0.2:1234"
+	reqProxyXFFOnly.Header.Set("X-Forwarded-For", "9.9.9.9, 8.8.8.8")
+	if ip := ExtractClientIP(reqProxyXFFOnly, true); ip != "172.18.0.2" {
+		t.Fatalf("expected X-Forwarded-For ignored and peer IP 172.18.0.2 returned, got %q", ip)
+	}
+
+	// Untrusted peer ignores both X-Real-IP and X-Forwarded-For.
 	reqDirect := httptest.NewRequest(http.MethodGet, "/", nil)
 	reqDirect.RemoteAddr = "203.0.113.10:1234"
-	reqDirect.Header.Set("X-Forwarded-For", "1.2.3.4")
+	reqDirect.Header.Set("X-Real-IP", "1.2.3.4")
+	reqDirect.Header.Set("X-Forwarded-For", "5.6.7.8")
 	if ip := ExtractClientIP(reqDirect, true); ip != "203.0.113.10" {
-		t.Fatalf("untrusted peer must ignore XFF, got %q", ip)
+		t.Fatalf("untrusted peer must ignore proxy headers, got %q", ip)
+	}
+
+	// IPv6 addresses in the same /64 share one rate-limit bucket.
+	limV6 := NewBoundedIPRateLimiter(1, time.Minute, 16, func() time.Time { return now })
+	if ok, _ := limV6.Allow("2001:db8:abcd:0012::cafe"); !ok {
+		t.Fatal("1st IPv6 request should pass")
+	}
+	if ok, _ := limV6.Allow("2001:db8:abcd:0012:ffff::1"); ok {
+		t.Fatal("2nd IPv6 request in same /64 must be rate limited")
 	}
 }
 
@@ -288,7 +312,9 @@ func TestEndToEndAuthOAuth21MCPAndRevocation(t *testing.T) {
 	}
 	optRec := httptest.NewRecorder()
 	h.ServeHTTP(optRec, httptest.NewRequest(http.MethodOptions, "/mcp", nil))
-	if optRec.Code != http.StatusNoContent || !strings.Contains(optRec.Header().Get("Access-Control-Expose-Headers"), "WWW-Authenticate") {
+	if optRec.Code != http.StatusNoContent ||
+		!strings.Contains(optRec.Header().Get("Access-Control-Expose-Headers"), "WWW-Authenticate") ||
+		!strings.Contains(optRec.Header().Get("Access-Control-Expose-Headers"), "Retry-After") {
 		t.Fatalf("OPTIONS /mcp unexpected: %d %+v", optRec.Code, optRec.Header())
 	}
 
@@ -910,5 +936,126 @@ func TestWebAndMCPConventions(t *testing.T) {
 		if !strings.Contains(idxHTML, want) {
 			t.Fatalf("index.html missing head tag %q", want)
 		}
+	}
+}
+
+type countingPinger struct {
+	calls        atomic.Int32
+	delay        time.Duration
+	sawCanceled  atomic.Bool
+	lastHasDL    atomic.Bool
+	lastRemMS    atomic.Int64
+}
+
+func (p *countingPinger) Ping(ctx context.Context) bool {
+	p.calls.Add(1)
+	if dl, ok := ctx.Deadline(); ok {
+		p.lastHasDL.Store(true)
+		p.lastRemMS.Store(time.Until(dl).Milliseconds())
+	}
+	if p.delay > 0 {
+		select {
+		case <-time.After(p.delay):
+		case <-ctx.Done():
+			p.sawCanceled.Store(true)
+			return false
+		}
+	}
+	return ctx.Err() == nil
+}
+
+func TestHealthSingleflightStaticHardeningAndLiveConventions(t *testing.T) {
+	// 1. Singleflight coalescing + detached 3s probe context on /api/v1/health.
+	dbPing := &countingPinger{delay: 40 * time.Millisecond}
+	customMCP, err := mcp.NewHandler(mcp.Deps{
+		SearchEngine:   fakeEngine{},
+		AllowAnonymous: true,
+		GlobalLimiter:  mcp.NewGlobalCostLimiter(77, 500, nil),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := NewHandler(Deps{
+		DB:              dbPing,
+		SearchEngine:    fakeEngine{},
+		MCPHandler:      customMCP,
+		MCPHealthStatus: customMCP.HealthStatus,
+		AllowAnonymous:  true,
+	})
+
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			ctx := context.Background()
+			if idx == 0 {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithCancel(ctx)
+				// Cancel leader caller immediately; detached probe must still succeed.
+				cancel()
+			}
+			req := httptest.NewRequest(http.MethodGet, "/api/v1/health", nil).WithContext(ctx)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+		}(i)
+	}
+	wg.Wait()
+	if got := dbPing.calls.Load(); got != 1 {
+		t.Fatalf("expected singleflight to coalesce 6 concurrent health probes into 1 DB ping, got %d", got)
+	}
+	if dbPing.sawCanceled.Load() {
+		t.Fatal("detached health probe must not be canceled when caller context cancels")
+	}
+
+	// 2. /healthz applies 2s deadline to DB.Ping.
+	hzPing := &countingPinger{}
+	hHZ := NewHandler(Deps{DB: hzPing})
+	reqHZ := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	reqHZ.RemoteAddr = "127.0.0.1:4444"
+	recHZ := httptest.NewRecorder()
+	hHZ.ServeHTTP(recHZ, reqHZ)
+	if recHZ.Code != http.StatusOK || !hzPing.lastHasDL.Load() || hzPing.lastRemMS.Load() > 2100 {
+		t.Fatalf("expected /healthz 200 with <=2s ping deadline, got code=%d hasDL=%v remMS=%d", recHZ.Code, hzPing.lastHasDL.Load(), hzPing.lastRemMS.Load())
+	}
+
+	// 3. Nil SearchEngine guard on /api/v1/stats returns 503 safely.
+	recNilStats := httptest.NewRecorder()
+	hHZ.ServeHTTP(recNilStats, httptest.NewRequest(http.MethodGet, "/api/v1/stats", nil))
+	if recNilStats.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when SearchEngine is nil, got %d", recNilStats.Code)
+	}
+
+	// 4. /static/ disables directory listing, blocks /static/index.html, and requires exact hash for immutable.
+	for _, blocked := range []string{"/static/", "/static/icons/", "/static/icons", "/static/index.html"} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, blocked, nil))
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("expected 404 for %s, got %d", blocked, rec.Code)
+		}
+	}
+	recWrongVer := httptest.NewRecorder()
+	h.ServeHTTP(recWrongVer, httptest.NewRequest(http.MethodGet, "/static/styles.css?v=bogus", nil))
+	if recWrongVer.Code != http.StatusOK || strings.Contains(recWrongVer.Header().Get("Cache-Control"), "immutable") {
+		t.Fatalf("bogus version query must not receive immutable Cache-Control, got %d %q", recWrongVer.Code, recWrongVer.Header().Get("Cache-Control"))
+	}
+	recIdx := httptest.NewRecorder()
+	h.ServeHTTP(recIdx, httptest.NewRequest(http.MethodGet, "/", nil))
+	reVer := regexp.MustCompile(`/static/styles\.css\?v=([0-9a-f]+)`)
+	m := reVer.FindStringSubmatch(recIdx.Body.String())
+	if len(m) < 2 {
+		t.Fatalf("failed to find versioned styles.css in index.html")
+	}
+	recExactVer := httptest.NewRecorder()
+	h.ServeHTTP(recExactVer, httptest.NewRequest(http.MethodGet, "/static/styles.css?v="+m[1], nil))
+	if recExactVer.Code != http.StatusOK || !strings.Contains(recExactVer.Header().Get("Cache-Control"), "immutable") {
+		t.Fatalf("exact cssVer query expected immutable Cache-Control, got %d %q", recExactVer.Code, recExactVer.Header().Get("Cache-Control"))
+	}
+
+	// 5. llms-full.txt reflects live MCPHealthStatus rate-limit config (burst 500, refill 77).
+	recFull := httptest.NewRecorder()
+	h.ServeHTTP(recFull, httptest.NewRequest(http.MethodGet, "/llms-full.txt", nil))
+	if !strings.Contains(recFull.Body.String(), "burst capacity 500 tokens, steady refill 77 tokens/second") {
+		t.Fatalf("expected live rate-limit budget in llms-full.txt:\n%s", recFull.Body.String())
 	}
 }

@@ -7,8 +7,10 @@ import (
 	"image"
 	"image/color"
 	"image/jpeg"
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"steam.cubus.sh/internal/config"
 	"steam.cubus.sh/internal/db"
@@ -18,11 +20,14 @@ import (
 )
 
 type fakeGPU struct {
-	available   bool
-	lastPrio    gpuclient.Priority
-	textCalls   int
-	imageCalls  int
-	audioCalls  int
+	available       bool
+	lastPrio        gpuclient.Priority
+	textCalls       int
+	imageCalls      int
+	audioCalls      int
+	maxTextBatch    int
+	maxImageBatch   int
+	maxAudioBatch   int
 }
 
 func (f *fakeGPU) Available() bool { return f.available }
@@ -30,6 +35,9 @@ func (f *fakeGPU) ModelIDs() (string, string, string) { return "bge-m3", "siglip
 func (f *fakeGPU) EmbedText(_ context.Context, texts []string, p gpuclient.Priority) ([][]float32, error) {
 	f.lastPrio = p
 	f.textCalls++
+	if len(texts) > f.maxTextBatch {
+		f.maxTextBatch = len(texts)
+	}
 	out := make([][]float32, len(texts))
 	for i := range out {
 		out[i] = make([]float32, db.TextEmbeddingDim)
@@ -43,6 +51,9 @@ func (f *fakeGPU) EmbedImageText(context.Context, []string, gpuclient.Priority) 
 func (f *fakeGPU) EmbedImages(_ context.Context, imgs [][]byte, p gpuclient.Priority) ([][]float32, error) {
 	f.lastPrio = p
 	f.imageCalls++
+	if len(imgs) > f.maxImageBatch {
+		f.maxImageBatch = len(imgs)
+	}
 	out := make([][]float32, len(imgs))
 	for i := range out {
 		out[i] = make([]float32, db.VisualEmbeddingDim)
@@ -56,6 +67,9 @@ func (f *fakeGPU) EmbedAudioText(context.Context, []string, gpuclient.Priority) 
 func (f *fakeGPU) EmbedAudio(_ context.Context, wfs [][]byte, _ int, p gpuclient.Priority) ([][]float32, error) {
 	f.lastPrio = p
 	f.audioCalls++
+	if len(wfs) > f.maxAudioBatch {
+		f.maxAudioBatch = len(wfs)
+	}
 	out := make([][]float32, len(wfs))
 	for i := range out {
 		out[i] = make([]float32, db.AudioEmbeddingDim)
@@ -76,19 +90,24 @@ func (m *fakeMedia) FetchHLSSampleBytes(context.Context, string, int, int64) ([]
 }
 
 type fakeEmbedStore struct {
-	rt          models.RuntimeSettings
-	textPending []TextTitleRow
-	visPending  []VisualTitleRow
-	audPending  []AudioTitleRow
-	savedText   []TextVectorRecord
-	savedVis    []VisualVectorRecord
-	savedAud    []AudioVectorRecord
+	rt           models.RuntimeSettings
+	textPending  []TextTitleRow
+	visPending   []VisualTitleRow
+	audPending   []AudioTitleRow
+	savedText    []TextVectorRecord
+	savedVis     []VisualVectorRecord
+	savedAud     []AudioVectorRecord
+	completedVis []int64
+	completedAud []int64
+	lastTextLim  int
+	lastAudLim   int
 }
 
 func (s *fakeEmbedStore) GetRuntimeSettings(context.Context) (models.RuntimeSettings, error) {
 	return s.rt, nil
 }
-func (s *fakeEmbedStore) ListPendingTextTitles(context.Context, int) ([]TextTitleRow, error) {
+func (s *fakeEmbedStore) ListPendingTextTitles(_ context.Context, limit int) ([]TextTitleRow, error) {
+	s.lastTextLim = limit
 	out := s.textPending
 	s.textPending = nil
 	return out, nil
@@ -102,16 +121,19 @@ func (s *fakeEmbedStore) ListPendingVisualTitles(context.Context, int) ([]Visual
 	s.visPending = nil
 	return out, nil
 }
-func (s *fakeEmbedStore) SaveVisualEmbeddings(_ context.Context, _ []int64, _ []int64, recs []VisualVectorRecord) error {
+func (s *fakeEmbedStore) SaveVisualEmbeddings(_ context.Context, _ []int64, completed []int64, recs []VisualVectorRecord) error {
+	s.completedVis = append(s.completedVis, completed...)
 	s.savedVis = append(s.savedVis, recs...)
 	return nil
 }
-func (s *fakeEmbedStore) ListPendingAudioTitles(context.Context, int) ([]AudioTitleRow, error) {
+func (s *fakeEmbedStore) ListPendingAudioTitles(_ context.Context, limit int) ([]AudioTitleRow, error) {
+	s.lastAudLim = limit
 	out := s.audPending
 	s.audPending = nil
 	return out, nil
 }
-func (s *fakeEmbedStore) SaveAudioEmbeddings(_ context.Context, _ []int64, recs []AudioVectorRecord) error {
+func (s *fakeEmbedStore) SaveAudioEmbeddings(_ context.Context, completed []int64, recs []AudioVectorRecord) error {
+	s.completedAud = append(s.completedAud, completed...)
 	s.savedAud = append(s.savedAud, recs...)
 	return nil
 }
@@ -229,25 +251,143 @@ func TestEmbedderPermanentMediaErrorsDoNotStarveQueue(t *testing.T) {
 		}
 	}
 
-	// Repeated transient errors cap after maxTransientMediaAttempts so queue is never permanently wedged.
+	// Transient media errors must NEVER permanently mark titles complete; return error so runLoop backs off.
 	transientStore := &fakeEmbedStore{
 		rt: models.RuntimeSettings{EmbedderEnabled: true},
 	}
 	wT := NewWorker(transientStore, &fakeGPU{available: true}, failingMedia{err: errors.New("temporary 503")}, cfg)
-	for attempt := 1; attempt <= maxTransientMediaAttempts; attempt++ {
+	for attempt := 1; attempt <= 5; attempt++ {
 		transientStore.visPending = []VisualTitleRow{{
 			AppID:       99,
 			Screenshots: []string{"https://shared.fastly.steamstatic.com/flaky.jpg"},
 		}}
 		n, err := wT.RunOnce(ctx)
-		if err != nil {
-			t.Fatalf("attempt %d unexpected err: %v", attempt, err)
+		if err == nil {
+			t.Fatalf("attempt %d expected transient error for backoff, got nil", attempt)
 		}
-		if attempt < maxTransientMediaAttempts && n != 0 {
-			t.Fatalf("attempt %d should defer, got n=%d", attempt, n)
+		if n != 0 {
+			t.Fatalf("attempt %d should not mark completed, got n=%d", attempt, n)
 		}
-		if attempt == maxTransientMediaAttempts && n != 1 {
-			t.Fatalf("attempt %d should mark complete to prevent starvation, got n=%d", attempt, n)
+	}
+	if len(transientStore.completedVis) != 0 {
+		t.Fatalf("transient visual errors must never mark visual_embedded_at=NOW(), completed=%v", transientStore.completedVis)
+	}
+
+	// Transient ffmpeg error on audio must also return error without marking completed.
+	transientAudStore := &fakeEmbedStore{
+		rt: models.RuntimeSettings{EmbedderEnabled: true},
+		audPending: []AudioTitleRow{{
+			AppID:         100,
+			TrailerHLSURL: "https://video.fastly.steamstatic.com/t.m3u8",
+		}},
+	}
+	wAud := NewWorker(transientAudStore, &fakeGPU{available: true}, &fakeMedia{}, cfg)
+	wAud.audioFn = func(context.Context, []byte, string, int, int, time.Duration) ([]byte, error) {
+		return nil, context.DeadlineExceeded
+	}
+	if n, err := wAud.RunOnce(ctx); err == nil || n != 0 || len(transientAudStore.completedAud) != 0 {
+		t.Fatalf("transient audio ffmpeg error must defer with error: n=%d err=%v completed=%v", n, err, transientAudStore.completedAud)
+	}
+}
+
+func TestEmbedderBackgroundBatchCapsAndSafeTextAndIdleStatus(t *testing.T) {
+	ctx := context.Background()
+	cfg := config.Default()
+	cfg.EmbedderTextBatchSize = 32
+	cfg.EmbedderVisualBatchSize = 8
+	cfg.EmbedderAudioBatchSize = 8
+
+	// 1. Idle / disabled worker must not claim gpuStatus == "ok" without calling gpu-worker.
+	idleStore := &fakeEmbedStore{rt: models.RuntimeSettings{EmbedderEnabled: false}}
+	idleWorker := NewWorker(idleStore, &fakeGPU{available: true}, &fakeMedia{}, cfg)
+	if _, err := idleWorker.RunOnce(ctx); err != nil {
+		t.Fatalf("disabled RunOnce failed: %v", err)
+	}
+	if st := idleWorker.Status(); st.GPUWorkerStatus == "ok" {
+		t.Fatalf("disabled worker must not report gpuStatus=ok, got %q", st.GPUWorkerStatus)
+	}
+
+	// 2. Background GPU submission caps: text <= 16, visual <= 12 frames/call, audio <= 2 tracks/call.
+	gpu := &fakeGPU{available: true}
+	textRows := make([]TextTitleRow, 20)
+	for i := range textRows {
+		textRows[i] = TextTitleRow{AppID: int64(i + 1), Name: "Game"}
+	}
+	visRows := make([]VisualTitleRow, 4)
+	for i := range visRows {
+		visRows[i] = VisualTitleRow{
+			AppID: int64(i + 1),
+			Screenshots: []string{
+				"https://shared.fastly.steamstatic.com/1.jpg",
+				"https://shared.fastly.steamstatic.com/2.jpg",
+				"https://shared.fastly.steamstatic.com/3.jpg",
+				"https://shared.fastly.steamstatic.com/4.jpg",
+				"https://shared.fastly.steamstatic.com/5.jpg",
+			},
 		}
+	}
+	audRows := make([]AudioTitleRow, 5)
+	for i := range audRows {
+		audRows[i] = AudioTitleRow{
+			AppID:         int64(i + 1),
+			TrailerHLSURL: "https://video.fastly.steamstatic.com/t.m3u8",
+		}
+	}
+
+	store := &fakeEmbedStore{
+		rt:          models.RuntimeSettings{EmbedderEnabled: true},
+		textPending: textRows,
+		visPending:  visRows,
+		audPending:  audRows,
+	}
+	w := NewWorker(store, gpu, &fakeMedia{jpegBytes: makeSampleJPEG(t)}, cfg)
+	w.audioFn = func(context.Context, []byte, string, int, int, time.Duration) ([]byte, error) {
+		return []byte{0, 0, 0, 0, 0, 0, 0x80, 0x3f}, nil
+	}
+
+	for step := range 3 {
+		if _, err := w.RunOnce(ctx); err != nil {
+			t.Fatalf("step %d failed: %v", step, err)
+		}
+	}
+	if store.lastTextLim != maxBackgroundTextBatch || gpu.maxTextBatch > maxBackgroundTextBatch {
+		t.Fatalf("text cap violated: queryLimit=%d maxBatch=%d", store.lastTextLim, gpu.maxTextBatch)
+	}
+	if gpu.maxImageBatch > maxBackgroundVisualBatch || gpu.imageCalls < 2 {
+		t.Fatalf("visual frame cap violated: maxBatch=%d calls=%d", gpu.maxImageBatch, gpu.imageCalls)
+	}
+	if store.lastAudLim != maxBackgroundAudioBatch || gpu.maxAudioBatch > maxBackgroundAudioBatch || gpu.audioCalls < 3 {
+		t.Fatalf("audio cap violated: queryLimit=%d maxBatch=%d calls=%d", store.lastAudLim, gpu.maxAudioBatch, gpu.audioCalls)
+	}
+	if st := w.Status(); st.GPUWorkerStatus != "ok" {
+		t.Fatalf("expected gpuStatus=ok after successful GPU calls, got %q", st.GPUWorkerStatus)
+	}
+
+	// 3. Context cancellation inside visual loop aborts immediately without saving.
+	cctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	cancelStore := &fakeEmbedStore{
+		rt: models.RuntimeSettings{EmbedderEnabled: true},
+		visPending: []VisualTitleRow{{
+			AppID:       77,
+			Screenshots: []string{"https://shared.fastly.steamstatic.com/1.jpg"},
+		}},
+	}
+	wCancel := NewWorker(cancelStore, &fakeGPU{available: true}, &fakeMedia{jpegBytes: makeSampleJPEG(t)}, cfg)
+	if _, err := wCancel.RunOnce(cctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if len(cancelStore.completedVis) != 0 {
+		t.Fatal("canceled visual batch must not save")
+	}
+
+	// 4. safeText redacts secrets and truncates UTF-8 cleanly by runes.
+	rawErr := "GET https://user:pass@example.com/x?token=SECRET_123\n" + strings.Repeat("한", 350)
+	sanitized := safeText(rawErr, 300)
+	if strings.Contains(sanitized, "SECRET_123") || strings.Contains(sanitized, "user:pass") || strings.Contains(sanitized, "\n") {
+		t.Fatalf("safeText did not sanitize properly: %q", sanitized)
+	}
+	if !utf8.ValidString(sanitized) || len([]rune(sanitized)) > 300 {
+		t.Fatalf("safeText broke UTF-8 or rune limit: runes=%d valid=%v", len([]rune(sanitized)), utf8.ValidString(sanitized))
 	}
 }

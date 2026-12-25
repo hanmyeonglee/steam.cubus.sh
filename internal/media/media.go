@@ -23,6 +23,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"golang.org/x/image/draw"
@@ -39,6 +40,9 @@ const (
 	MaxVisualEdgePx                  = 1024
 	MaxEncodedVisualBytes            = 512 * 1024
 	FFmpegFormatWhitelist            = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,gif,mpegts,aac,mp3,ogg,wav,flac"
+	FFmpegCodecWhitelist             = "h264,vp8,vp9,av1,gif,mjpeg,png,webp,aac,mp3,opus,vorbis,flac,pcm_s16le,pcm_f32le,hevc,mpeg4,theora"
+	MaxRawHostLen                    = 1024
+	MaxErrorDrainBytes         int64 = 4096
 	MaxFFmpegPCMBytes          int64 = 48_000 * 60 * 4 // 60s @ 48kHz f32le mono (~11.5 MiB)
 	MaxFFmpegStderrBytes       int64 = 4096
 )
@@ -194,6 +198,9 @@ func ValidateSteamMediaURL(rawURL string) (string, error) {
 	if rawHost == "" || strings.HasSuffix(rawHost, ".") {
 		return "", fmt.Errorf("%w: missing or invalid hostname", ErrMediaSecurity)
 	}
+	if len(rawHost) > MaxRawHostLen {
+		return "", fmt.Errorf("%w: hostname exceeds max length", ErrMediaSecurity)
+	}
 
 	asciiHost, err := idna.Lookup.ToASCII(rawHost)
 	if err != nil {
@@ -273,6 +280,7 @@ func ResolveAndValidateHost(ctx context.Context, host string, resolver DNSResolv
 // Fetcher downloads Steam CDN media with DNS-pinned public IP enforcement and byte caps.
 type Fetcher struct {
 	client    *http.Client
+	timeout   time.Duration
 	maxBytes  int64
 	userAgent string
 	resolver  DNSResolver
@@ -311,6 +319,7 @@ func NewFetcher(timeout time.Duration, opts ...FetcherOption) *Fetcher {
 		timeout = DefaultMediaTimeout
 	}
 	f := &Fetcher{
+		timeout:   timeout,
 		maxBytes:  DefaultMaxMediaBytes,
 		userAgent: "steam.cubus.sh/0.1 (+https://steam.cubus.sh)",
 		resolver:  defaultDNSResolver,
@@ -388,8 +397,12 @@ func (f *Fetcher) FetchBytesWithURL(ctx context.Context, rawURL string, maxBytes
 	if err != nil {
 		return nil, "", "", err
 	}
+	visited := map[string]struct{}{currentURL: {}}
 
 	for hop := 0; hop <= MaxRedirectHops; hop++ {
+		if err := ctx.Err(); err != nil {
+			return nil, "", "", err
+		}
 		parsed, err := url.Parse(currentURL)
 		if err != nil {
 			return nil, "", "", fmt.Errorf("%w: invalid URL", ErrMediaSecurity)
@@ -407,6 +420,9 @@ func (f *Fetcher) FetchBytesWithURL(ctx context.Context, rawURL string, maxBytes
 
 		resp, err := f.client.Do(req)
 		if err != nil {
+			if ctx.Err() != nil {
+				return nil, "", "", ctx.Err()
+			}
 			if errors.Is(err, ErrMediaSecurity) {
 				return nil, "", "", err
 			}
@@ -419,14 +435,14 @@ func (f *Fetcher) FetchBytesWithURL(ctx context.Context, rawURL string, maxBytes
 			resp.StatusCode == http.StatusTemporaryRedirect ||
 			resp.StatusCode == http.StatusPermanentRedirect {
 			loc := strings.TrimSpace(resp.Header.Get("Location"))
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, MaxErrorDrainBytes))
 			resp.Body.Close()
 
 			if hop >= MaxRedirectHops {
-				return nil, "", "", errors.New("too many redirects while fetching Steam media")
+				return nil, "", "", fmt.Errorf("%w: too many redirects while fetching Steam media", ErrMediaPermanent)
 			}
 			if loc == "" {
-				return nil, "", "", errors.New("redirect response missing Location header")
+				return nil, "", "", fmt.Errorf("%w: redirect response missing Location header", ErrMediaPermanent)
 			}
 			ref, err := url.Parse(loc)
 			if err != nil {
@@ -437,19 +453,26 @@ func (f *Fetcher) FetchBytesWithURL(ctx context.Context, rawURL string, maxBytes
 			if err != nil {
 				return nil, "", "", err
 			}
+			if _, seen := visited[validated]; seen {
+				return nil, "", "", fmt.Errorf("%w: redirect loop detected while fetching Steam media", ErrMediaPermanent)
+			}
+			visited[validated] = struct{}{}
 			currentURL = validated
 			continue
 		}
 
 		if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, MaxErrorDrainBytes))
 			resp.Body.Close()
 			return nil, "", "", fmt.Errorf("%w (HTTP %d)", ErrMediaNotFound, resp.StatusCode)
 		}
 		if resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != http.StatusTooManyRequests {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, MaxErrorDrainBytes))
 			resp.Body.Close()
 			return nil, "", "", fmt.Errorf("%w (HTTP %d)", ErrMediaPermanent, resp.StatusCode)
 		}
 		if resp.StatusCode != http.StatusOK {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, MaxErrorDrainBytes))
 			resp.Body.Close()
 			return nil, "", "", fmt.Errorf("steam media fetch returned HTTP %d", resp.StatusCode)
 		}
@@ -464,6 +487,9 @@ func (f *Fetcher) FetchBytesWithURL(ctx context.Context, rawURL string, maxBytes
 		data, readErr := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 		resp.Body.Close()
 		if readErr != nil {
+			if ctx.Err() != nil {
+				return nil, "", "", ctx.Err()
+			}
 			return nil, "", "", fmt.Errorf("failed reading Steam media body: %w", readErr)
 		}
 		if int64(len(data)) > limit {
@@ -474,7 +500,7 @@ func (f *Fetcher) FetchBytesWithURL(ctx context.Context, rawURL string, maxBytes
 		return data, ct, currentURL, nil
 	}
 
-	return nil, "", "", errors.New("redirect loop exhausted")
+	return nil, "", "", fmt.Errorf("%w: redirect loop exhausted", ErrMediaPermanent)
 }
 
 // FetchHLSSampleBytes safely downloads initial media segments from an HLS playlist
@@ -487,14 +513,20 @@ func (f *Fetcher) FetchHLSSampleBytes(ctx context.Context, m3u8URL string, maxSe
 	if maxBytes > 0 {
 		budget = maxBytes
 	}
+	totalTimeout := 2 * f.timeout
+	if totalTimeout <= 0 {
+		totalTimeout = 2 * DefaultMediaTimeout
+	}
+	hlsCtx, cancel := context.WithTimeout(ctx, totalTimeout)
+	defer cancel()
 
-	rawPlaylist, _, playlistURL, err := f.FetchBytesWithURL(ctx, m3u8URL, min(budget, 512*1024))
+	rawPlaylist, _, playlistURL, err := f.FetchBytesWithURL(hlsCtx, m3u8URL, min(budget, 512*1024))
 	if err != nil {
 		return nil, err
 	}
 	lines := nonEmptyLines(string(rawPlaylist))
 	if variantURL := selectHLSVariantURL(playlistURL, lines); variantURL != "" {
-		rawPlaylist, _, playlistURL, err = f.FetchBytesWithURL(ctx, variantURL, min(budget, 512*1024))
+		rawPlaylist, _, playlistURL, err = f.FetchBytesWithURL(hlsCtx, variantURL, min(budget, 512*1024))
 		if err != nil {
 			return nil, err
 		}
@@ -530,12 +562,12 @@ func (f *Fetcher) FetchHLSSampleBytes(ctx context.Context, m3u8URL string, maxSe
 	}
 
 	if len(segmentURLs) == 0 {
-		return nil, errors.New("HLS playlist contained no playable media segments")
+		return nil, fmt.Errorf("%w: HLS playlist contained no playable media segments", ErrMediaPermanent)
 	}
 
 	var buf bytes.Buffer
 	if initURL != "" {
-		seg, _, err := f.FetchBytes(ctx, initURL, budget)
+		seg, _, err := f.FetchBytes(hlsCtx, initURL, budget)
 		if err != nil {
 			return nil, err
 		}
@@ -546,7 +578,7 @@ func (f *Fetcher) FetchHLSSampleBytes(ctx context.Context, m3u8URL string, maxSe
 		if remaining <= 0 {
 			break
 		}
-		seg, _, err := f.FetchBytes(ctx, segURL, remaining)
+		seg, _, err := f.FetchBytes(hlsCtx, segURL, remaining)
 		if err != nil {
 			return nil, err
 		}
@@ -729,22 +761,45 @@ func sanitizeSuffix(suffix string) string {
 	return s
 }
 
+func newFFmpegCmd(runCtx context.Context, args []string) *exec.Cmd {
+	fullArgs := append([]string{
+		"-nostdin",
+		"-hide_banner",
+		"-loglevel", "error",
+		"-threads", "2",
+		"-max_alloc", "67108864",
+		"-probesize", "8M",
+		"-analyzeduration", "5M",
+		"-protocol_whitelist", "file,pipe",
+		"-format_whitelist", FFmpegFormatWhitelist,
+		"-codec_whitelist", FFmpegCodecWhitelist,
+	}, args...)
+
+	cmd := exec.CommandContext(runCtx, "ffmpeg", fullArgs...)
+	// Isolate subprocess env so parent secrets are never exposed to ffmpeg.
+	cmd.Env = []string{"PATH=/usr/bin:/bin", "TMPDIR=/tmp"}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil || cmd.Process.Pid <= 0 {
+			return nil
+		}
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	cmd.WaitDelay = 3 * time.Second
+	return cmd
+}
+
 func runFFmpeg(ctx context.Context, args []string, timeout time.Duration, maxStdout int64) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if timeout <= 0 {
 		timeout = FFmpegTimeout
 	}
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	fullArgs := append([]string{
-		"-nostdin",
-		"-hide_banner",
-		"-loglevel", "error",
-		"-protocol_whitelist", "file,pipe",
-		"-format_whitelist", FFmpegFormatWhitelist,
-	}, args...)
-
-	cmd := exec.CommandContext(runCtx, "ffmpeg", fullArgs...)
+	cmd := newFFmpegCmd(runCtx, args)
 	stdoutPipe, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, fmt.Errorf("ffmpeg stdout pipe: %w", err)
@@ -754,6 +809,9 @@ func runFFmpeg(ctx context.Context, args []string, timeout time.Duration, maxStd
 		return nil, fmt.Errorf("ffmpeg stderr pipe: %w", err)
 	}
 	if err := cmd.Start(); err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, fmt.Errorf("failed to start ffmpeg: %w", err)
 	}
 
@@ -776,13 +834,20 @@ func runFFmpeg(ctx context.Context, args []string, timeout time.Duration, maxStd
 	<-stderrDone
 
 	waitErr := cmd.Wait()
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	if runCtx.Err() == context.DeadlineExceeded {
-		return nil, fmt.Errorf("ffmpeg timed out after %s", timeout)
+		return nil, fmt.Errorf("ffmpeg timed out after %s: %w", timeout, context.DeadlineExceeded)
 	}
 	if waitErr != nil {
 		msg := strings.TrimSpace(stderrBuf.String())
 		if len(msg) > 300 {
 			msg = msg[:300]
+		}
+		var exitErr *exec.ExitError
+		if errors.As(waitErr, &exitErr) && exitErr.ExitCode() > 0 {
+			return nil, fmt.Errorf("%w: ffmpeg failed: %v (%s)", ErrMediaPermanent, waitErr, msg)
 		}
 		return nil, fmt.Errorf("ffmpeg failed: %w (%s)", waitErr, msg)
 	}
@@ -819,6 +884,7 @@ func ExtractKeyframesFromBytes(ctx context.Context, data []byte, suffix string, 
 	_, err = runFFmpeg(ctx, []string{
 		"-y",
 		"-i", inputPath,
+		"-an", "-sn", "-dn",
 		"-vf", "fps=1,scale='min(640,iw)':-2",
 		"-frames:v", strconv.Itoa(clamped),
 		"-q:v", "4",
@@ -857,7 +923,7 @@ func ExtractKeyframesFromBytes(ctx context.Context, data []byte, suffix string, 
 // using transient temp storage deleted unconditionally via defer os.RemoveAll.
 func ExtractAudioWaveform(ctx context.Context, data []byte, suffix string, sampleRate, maxDurationSeconds int, timeout time.Duration) ([]byte, error) {
 	if len(data) == 0 {
-		return nil, errors.New("cannot extract audio from empty media payload")
+		return nil, fmt.Errorf("%w: cannot extract audio from empty media payload", ErrMediaPermanent)
 	}
 	if sampleRate <= 0 {
 		sampleRate = 48_000
@@ -883,7 +949,7 @@ func ExtractAudioWaveform(ctx context.Context, data []byte, suffix string, sampl
 
 	pcm, err := runFFmpeg(ctx, []string{
 		"-i", inputPath,
-		"-vn",
+		"-vn", "-sn", "-dn",
 		"-t", strconv.Itoa(clampedDuration),
 		"-ac", "1",
 		"-ar", strconv.Itoa(sampleRate),
@@ -896,7 +962,7 @@ func ExtractAudioWaveform(ctx context.Context, data []byte, suffix string, sampl
 
 	usable := len(pcm) - (len(pcm) % 4)
 	if usable <= 0 {
-		return nil, errors.New("media stream contained no usable audio track")
+		return nil, fmt.Errorf("%w: media stream contained no usable audio track", ErrMediaPermanent)
 	}
 	pcm = pcm[:usable]
 
@@ -905,7 +971,7 @@ func ExtractAudioWaveform(ctx context.Context, data []byte, suffix string, sampl
 		bits := binary.LittleEndian.Uint32(pcm[i : i+4])
 		v := math.Float32frombits(bits)
 		if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
-			return nil, errors.New("extracted audio waveform contains NaN or Inf sample")
+			return nil, fmt.Errorf("%w: extracted audio waveform contains NaN or Inf sample", ErrMediaPermanent)
 		}
 	}
 	return pcm, nil

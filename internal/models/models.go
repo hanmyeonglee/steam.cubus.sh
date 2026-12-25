@@ -13,6 +13,7 @@ const (
 	MaxPlaytimeHours = 1_000_000.0
 	MaxTagChars      = 64
 	MaxTags          = 20
+	MaxRawTagLen     = 2048
 )
 
 // DateOnly serializes as "YYYY-MM-DD" in JSON to match the Steam catalog API contract.
@@ -84,22 +85,30 @@ type SearchFilters struct {
 	ExcludeComingSoon   bool      `json:"exclude_coming_soon"`
 }
 
-// NormalizeAndValidate cleans tag strings and checks numeric bounds.
+// NormalizeAndValidate cleans tag strings and checks numeric and date bounds.
 func (f *SearchFilters) NormalizeAndValidate() error {
 	if f == nil {
 		return nil
 	}
-	cleaned := make([]string, 0, len(f.Tags))
-	seen := make(map[string]struct{}, len(f.Tags))
+	if len(f.Tags) > MaxTags*2 {
+		return fmt.Errorf("tags must contain at most %d entries", MaxTags*2)
+	}
+	capHint := min(len(f.Tags), MaxTags)
+	cleaned := make([]string, 0, capHint)
+	seen := make(map[string]struct{}, capHint)
 	for _, raw := range f.Tags {
+		if len(raw) > MaxRawTagLen {
+			return fmt.Errorf("tag entry exceeds maximum length of %d bytes", MaxRawTagLen)
+		}
+		if strings.ContainsRune(raw, 0) {
+			return fmt.Errorf("tags must not contain NUL bytes")
+		}
 		for _, part := range strings.Split(raw, ",") {
 			s := strings.TrimSpace(part)
 			if s == "" {
 				continue
 			}
-			if len([]rune(s)) > MaxTagChars {
-				s = string([]rune(s)[:MaxTagChars])
-			}
+			s = truncateRunes(s, MaxTagChars)
 			if _, ok := seen[s]; ok {
 				continue
 			}
@@ -127,11 +136,17 @@ func (f *SearchFilters) NormalizeAndValidate() error {
 			return fmt.Errorf("max_playtime_hours must be between 0 and %g", MaxPlaytimeHours)
 		}
 	}
+	if f.MinPlaytimeHours != nil && f.MaxPlaytimeHours != nil && *f.MinPlaytimeHours > *f.MaxPlaytimeHours {
+		return fmt.Errorf("min_playtime_hours must be <= max_playtime_hours")
+	}
 	if f.MinReviews != nil && (*f.MinReviews < 0 || *f.MinReviews > MaxPGInt32) {
 		return fmt.Errorf("min_reviews must be between 0 and %d", MaxPGInt32)
 	}
 	if f.MaxReviews != nil && (*f.MaxReviews < 0 || *f.MaxReviews > MaxPGInt32) {
 		return fmt.Errorf("max_reviews must be between 0 and %d", MaxPGInt32)
+	}
+	if f.MinReviews != nil && f.MaxReviews != nil && *f.MinReviews > *f.MaxReviews {
+		return fmt.Errorf("min_reviews must be <= max_reviews")
 	}
 	if f.MinPositivePct != nil && (*f.MinPositivePct < 0 || *f.MinPositivePct > 100) {
 		return fmt.Errorf("min_positive_pct must be between 0 and 100")
@@ -139,7 +154,24 @@ func (f *SearchFilters) NormalizeAndValidate() error {
 	if f.MaxPriceCents != nil && (*f.MaxPriceCents < 0 || *f.MaxPriceCents > MaxPGInt32) {
 		return fmt.Errorf("max_price_cents must be between 0 and %d", MaxPGInt32)
 	}
+	if f.ReleaseAfter != nil && f.ReleaseBefore != nil && !f.ReleaseAfter.IsZero() && !f.ReleaseBefore.IsZero() && f.ReleaseAfter.After(f.ReleaseBefore.Time) {
+		return fmt.Errorf("release_after must be <= release_before")
+	}
 	return nil
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	if len(s) <= maxRunes {
+		return s
+	}
+	count := 0
+	for i := range s {
+		if count == maxRunes {
+			return s[:i]
+		}
+		count++
+	}
+	return s
 }
 
 type RelatedApp struct {
@@ -310,4 +342,70 @@ type CatalogStats struct {
 	Embedder             EmbedderStatus  `json:"embedder"`
 	Last429At            *time.Time      `json:"last_429_at"`
 	Total429Count        int             `json:"total_429_count"`
+}
+
+// PublicCrawlerStatus exposes non-sensitive crawler telemetry for public/MCP responses.
+type PublicCrawlerStatus struct {
+	Running     bool       `json:"running"`
+	Phase       string     `json:"phase"`
+	LastCycleAt *time.Time `json:"last_cycle_at"`
+}
+
+// PublicEmbedderStatus exposes non-sensitive embedder telemetry for public/MCP responses.
+type PublicEmbedderStatus struct {
+	Running       bool       `json:"running"`
+	ActiveChannel *string    `json:"active_channel"`
+	LastCycleAt   *time.Time `json:"last_cycle_at"`
+}
+
+// PublicCatalogStats projects non-sensitive catalog coverage and worker state for public/MCP callers.
+type PublicCatalogStats struct {
+	TotalTitles          int                  `json:"total_titles"`
+	BasicSynced          int                  `json:"basic_synced"`
+	DetailsSynced        int                  `json:"details_synced"`
+	ReviewsSynced        int                  `json:"reviews_synced"`
+	ExtrasSynced         int                  `json:"extras_synced"`
+	RelatedAppsCount     int                  `json:"related_apps_count"`
+	TagsCount            int                  `json:"tags_count"`
+	ReviewsCount         int                  `json:"reviews_count"`
+	AchievementsCount    int                  `json:"achievements_count"`
+	PatchNotesCount      int                  `json:"patch_notes_count"`
+	SimilarTitlesCount   int                  `json:"similar_titles_count"`
+	TextEmbedded         int                  `json:"text_embedded"`
+	VisualEmbeddedTitles int                  `json:"visual_embedded_titles"`
+	VisualEmbeddedFrames int                  `json:"visual_embedded_frames"`
+	AudioEmbedded        int                  `json:"audio_embedded"`
+	Crawler              PublicCrawlerStatus  `json:"crawler"`
+	Embedder             PublicEmbedderStatus `json:"embedder"`
+}
+
+// ToPublic strips internal error strings, rate-limit diagnostics, and mutable runtime settings.
+func (s CatalogStats) ToPublic() PublicCatalogStats {
+	return PublicCatalogStats{
+		TotalTitles:          s.TotalTitles,
+		BasicSynced:          s.BasicSynced,
+		DetailsSynced:        s.DetailsSynced,
+		ReviewsSynced:        s.ReviewsSynced,
+		ExtrasSynced:         s.ExtrasSynced,
+		RelatedAppsCount:     s.RelatedAppsCount,
+		TagsCount:            s.TagsCount,
+		ReviewsCount:         s.ReviewsCount,
+		AchievementsCount:    s.AchievementsCount,
+		PatchNotesCount:      s.PatchNotesCount,
+		SimilarTitlesCount:   s.SimilarTitlesCount,
+		TextEmbedded:         s.TextEmbedded,
+		VisualEmbeddedTitles: s.VisualEmbeddedTitles,
+		VisualEmbeddedFrames: s.VisualEmbeddedFrames,
+		AudioEmbedded:        s.AudioEmbedded,
+		Crawler: PublicCrawlerStatus{
+			Running:     s.Crawler.Running,
+			Phase:       s.Crawler.Phase,
+			LastCycleAt: s.Crawler.LastCycleAt,
+		},
+		Embedder: PublicEmbedderStatus{
+			Running:       s.Embedder.Running,
+			ActiveChannel: s.Embedder.ActiveChannel,
+			LastCycleAt:   s.Embedder.LastCycleAt,
+		},
+	}
 }

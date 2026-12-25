@@ -14,6 +14,14 @@ import (
 	"steam.cubus.sh/internal/models"
 )
 
+const (
+	MaxRelatedApps  = 100
+	MaxReviews      = 100
+	MaxAchievements = 500
+	MinReleaseYear  = 1970
+	MaxReleaseYear  = 2100
+)
+
 var (
 	htmlTagRe       = regexp.MustCompile(`<[^>]+>`)
 	whitespaceRe    = regexp.MustCompile(`\s+`)
@@ -84,9 +92,9 @@ func StripHTML(raw string) string {
 	if raw == "" {
 		return ""
 	}
-	unescaped := html.UnescapeString(raw)
-	stripped := htmlTagRe.ReplaceAllString(unescaped, " ")
-	return strings.TrimSpace(whitespaceRe.ReplaceAllString(stripped, " "))
+	stripped := htmlTagRe.ReplaceAllString(raw, " ")
+	unescaped := html.UnescapeString(stripped)
+	return strings.TrimSpace(whitespaceRe.ReplaceAllString(unescaped, " "))
 }
 
 // ExtractInlineGIFURLs extracts deduplicated, SSRF-allowlisted Steam CDN GIF/animation URLs from store HTML.
@@ -142,7 +150,7 @@ func ParseReleaseDate(raw any, comingSoon bool) *models.DateOnly {
 		}
 		return dateFromUnix(int64(v))
 	}
-	text := strings.TrimSpace(fmt.Sprint(raw))
+	text := strings.TrimSpace(toString(raw))
 	if text == "" {
 		return nil
 	}
@@ -150,7 +158,7 @@ func ParseReleaseDate(raw any, comingSoon bool) *models.DateOnly {
 		yr, _ := strconv.Atoi(m[1])
 		mo, _ := strconv.Atoi(m[2])
 		dy, _ := strconv.Atoi(m[3])
-		if mo >= 1 && mo <= 12 && dy >= 1 && dy <= 31 {
+		if yr >= MinReleaseYear && yr <= MaxReleaseYear && mo >= 1 && mo <= 12 && dy >= 1 && dy <= 31 {
 			t := time.Date(yr, time.Month(mo), dy, 0, 0, 0, 0, time.UTC)
 			if t.Year() == yr && int(t.Month()) == mo && t.Day() == dy {
 				return &models.DateOnly{Time: t}
@@ -160,6 +168,9 @@ func ParseReleaseDate(raw any, comingSoon bool) *models.DateOnly {
 	}
 	for _, layout := range enDateLayouts {
 		if t, err := time.Parse(layout, text); err == nil {
+			if t.Year() < MinReleaseYear || t.Year() > MaxReleaseYear {
+				return nil
+			}
 			d := time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC)
 			return &models.DateOnly{Time: d}
 		}
@@ -172,6 +183,9 @@ func dateFromUnix(ts int64) *models.DateOnly {
 		return nil
 	}
 	t := time.Unix(ts, 0).UTC()
+	if t.Year() < MinReleaseYear || t.Year() > MaxReleaseYear {
+		return nil
+	}
 	d := time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC)
 	return &models.DateOnly{Time: d}
 }
@@ -510,7 +524,7 @@ func ParseAppDetails(appid int64, enData, koData map[string]any) (ParsedTitle, [
 	related := make([]models.RelatedApp, 0)
 	seenRelated := make(map[int64]struct{})
 	addRelated := func(id int64, appType, name string) {
-		if id <= 0 || id == appid {
+		if len(related) >= MaxRelatedApps || id <= 0 || id == appid {
 			return
 		}
 		if _, dup := seenRelated[id]; dup {
@@ -622,13 +636,30 @@ func asSlice(v any) []any {
 }
 
 func toString(v any) string {
-	if v == nil {
+	switch s := v.(type) {
+	case nil:
+		return ""
+	case string:
+		return s
+	case int, int32, int64, uint, uint32, uint64, float32, float64, bool:
+		return fmt.Sprint(s)
+	default:
 		return ""
 	}
-	if s, ok := v.(string); ok {
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	if len(s) <= maxRunes {
 		return s
 	}
-	return fmt.Sprint(v)
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	return string(r[:maxRunes])
 }
 
 func toBool(v any) bool {

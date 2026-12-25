@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"golang.org/x/crypto/argon2"
 )
@@ -22,6 +23,7 @@ const (
 	argonSaltBytes        = 16
 	argonKeyBytes         = 32
 	defaultHashConcurrent = 4
+	defaultAcquireTimeout = 2 * time.Second
 )
 
 var (
@@ -32,8 +34,9 @@ var (
 
 // PasswordHasher performs concurrency-bounded Argon2id password hashing and verification.
 type PasswordHasher struct {
-	sem       chan struct{}
-	dummyHash string
+	sem            chan struct{}
+	dummyHash      string
+	acquireTimeout time.Duration
 }
 
 func NewPasswordHasher(maxConcurrent int) *PasswordHasher {
@@ -41,7 +44,8 @@ func NewPasswordHasher(maxConcurrent int) *PasswordHasher {
 		maxConcurrent = defaultHashConcurrent
 	}
 	h := &PasswordHasher{
-		sem: make(chan struct{}, maxConcurrent),
+		sem:            make(chan struct{}, maxConcurrent),
+		acquireTimeout: defaultAcquireTimeout,
 	}
 	dummy, err := hashArgon2idRaw("dummy-timing-equalization-secret")
 	if err != nil {
@@ -95,10 +99,18 @@ func (h *PasswordHasher) acquire(ctx context.Context) error {
 		return nil
 	default:
 	}
+	timeout := h.acquireTimeout
+	if timeout <= 0 {
+		timeout = defaultAcquireTimeout
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
 	select {
 	case h.sem <- struct{}{}:
 		return nil
 	case <-ctx.Done():
+		return ErrHasherBusy
+	case <-timer.C:
 		return ErrHasherBusy
 	}
 }

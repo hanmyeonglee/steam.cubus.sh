@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -66,6 +67,9 @@ func main() {
 		slog.Error("configuration error", "err", err)
 		os.Exit(1)
 	}
+	for _, secretKey := range []string{"STEAM_WEB_API_KEY", "ADMIN_API_TOKEN", "MCP_BEARER_TOKEN", "DATABASE_URL"} {
+		_ = os.Unsetenv(secretKey)
+	}
 
 	adminCfg, err := admin.LoadConfig(cfg)
 	if err != nil {
@@ -106,16 +110,27 @@ func main() {
 	embedderWorker := embedder.NewWorker(embedder.NewPGStore(database), gpuClient, mediaFetcher, cfg)
 	searchService := search.NewService(database, gpuClient)
 
-	oauthServer := auth.NewOAuthServer(database, cfg.PublicBaseURL)
-	sessionMgr := auth.NewSessionManager(database, strings.HasPrefix(strings.ToLower(cfg.PublicBaseURL), "https://"))
-	passwordHasher := auth.NewPasswordHasher(4)
+	var (
+		oauthServer         *auth.OAuthServer
+		sessionMgr          *auth.SessionManager
+		passwordHasher      *auth.PasswordHasher
+		oauthVerifier       func(context.Context, string) (bool, error)
+		resourceMetadataURL string
+	)
+	if !cfg.MCPAllowAnonymous {
+		oauthServer = auth.NewOAuthServer(database, cfg.PublicBaseURL)
+		sessionMgr = auth.NewSessionManager(database, strings.HasPrefix(strings.ToLower(cfg.PublicBaseURL), "https://"))
+		passwordHasher = auth.NewPasswordHasher(4)
+		oauthVerifier = oauthServer.VerifyAccessToken
+		resourceMetadataURL = oauthServer.ResourceMetadataURL()
+	}
 
 	mcpLimiter := mcp.NewGlobalCostLimiter(float64(cfg.MCPGlobalRatePS), cfg.MCPGlobalBurst, nil)
 	mcpHandler, err := mcp.NewHandler(mcp.Deps{
 		SearchEngine:        searchService,
 		BearerToken:         cfg.MCPBearerToken,
-		OAuthVerifier:       oauthServer.VerifyAccessToken,
-		ResourceMetadataURL: oauthServer.ResourceMetadataURL(),
+		OAuthVerifier:       oauthVerifier,
+		ResourceMetadataURL: resourceMetadataURL,
 		PublicBaseURL:       cfg.PublicBaseURL,
 		AllowAnonymous:      cfg.MCPAllowAnonymous,
 		GlobalLimiter:       mcpLimiter,
@@ -189,31 +204,54 @@ func main() {
 		}
 	}
 
+	// Bind listeners synchronously before launching background workers.
+	publicLn, err := net.Listen("tcp", publicAddr)
+	if err != nil {
+		slog.Error("failed to bind public listener", "bind", publicAddr, "err", err)
+		os.Exit(1)
+	}
+	var adminLn net.Listener
+	if adminSrv != nil {
+		adminLn, err = net.Listen("tcp", adminBindAddr)
+		if err != nil {
+			_ = publicLn.Close()
+			slog.Error("failed to bind admin listener", "bind", adminBindAddr, "err", err)
+			os.Exit(1)
+		}
+	}
+
 	// Start background workers on a child context so fatal server exits cancel them immediately.
 	workerCtx, cancelWorkers := context.WithCancel(rootCtx)
 	defer cancelWorkers()
 	crawlerWorker.Start(workerCtx)
 	embedderWorker.Start(workerCtx)
 
-	go func() {
-		ticker := time.NewTicker(15 * time.Minute)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-workerCtx.Done():
-				return
-			case <-ticker.C:
-				reapCtx, cancelReap := context.WithTimeout(workerCtx, 10*time.Second)
-				if err := database.ReapExpiredAuth(reapCtx); err != nil {
-					slog.Warn("auth expiry reaper error", "err", err)
+	var reaperWG sync.WaitGroup
+	if !cfg.MCPAllowAnonymous {
+		reaperWG.Add(1)
+		go func() {
+			defer reaperWG.Done()
+			ticker := time.NewTicker(15 * time.Minute)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-workerCtx.Done():
+					return
+				case <-ticker.C:
+					reapCtx, cancelReap := context.WithTimeout(workerCtx, 10*time.Second)
+					if err := database.ReapExpiredAuth(reapCtx); err != nil {
+						slog.Warn("auth expiry reaper error", "err", err)
+					}
+					cancelReap()
 				}
-				cancelReap()
 			}
-		}
-	}()
+		}()
+	}
 
 	mcpAuthState := "oauth2.1"
-	if cfg.MCPBearerToken != "" {
+	if cfg.MCPAllowAnonymous {
+		mcpAuthState = "public"
+	} else if cfg.MCPBearerToken != "" {
 		mcpAuthState = "oauth2.1+static-bearer"
 	}
 	slog.Info("public API + Web UI + MCP starting",
@@ -225,7 +263,7 @@ func main() {
 
 	errCh := make(chan error, 2)
 	go func() {
-		if err := publicSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		if err := publicSrv.Serve(publicLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- fmt.Errorf("public server: %w", err)
 		}
 	}()
@@ -237,7 +275,7 @@ func main() {
 			"token_required", adminCfg.Token != "",
 		)
 		go func() {
-			if err := adminSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			if err := adminSrv.Serve(adminLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				errCh <- fmt.Errorf("admin server: %w", err)
 			}
 		}()
@@ -256,20 +294,31 @@ func main() {
 		stopSignals()
 	}
 
-	// Graceful teardown: cancel workers immediately, shut down HTTP servers, await workers, close DB.
+	// Graceful teardown: cancel workers, shut down HTTP servers concurrently, await workers, close DB.
 	cancelWorkers()
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 
+	var srvWG sync.WaitGroup
 	if adminSrv != nil {
-		if err := adminSrv.Shutdown(shutdownCtx); err != nil {
-			slog.Warn("admin server shutdown error", "err", err)
+		srvWG.Add(1)
+		go func() {
+			defer srvWG.Done()
+			if err := adminSrv.Shutdown(shutdownCtx); err != nil {
+				slog.Warn("admin server shutdown error", "err", err)
+			}
+		}()
+	}
+	srvWG.Add(1)
+	go func() {
+		defer srvWG.Done()
+		if err := publicSrv.Shutdown(shutdownCtx); err != nil {
+			slog.Warn("public server shutdown error", "err", err)
 		}
-	}
-	if err := publicSrv.Shutdown(shutdownCtx); err != nil {
-		slog.Warn("public server shutdown error", "err", err)
-	}
+	}()
+	srvWG.Wait()
 
+	reaperWG.Wait()
 	embedderWorker.Stop()
 	crawlerWorker.Stop()
 	database.Close()

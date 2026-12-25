@@ -1,8 +1,12 @@
 package crawler
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -133,14 +137,16 @@ func TestSteamClientRedactionAnd429Retry(t *testing.T) {
 }
 
 type fakeCrawlerStore struct {
-	rt         models.RuntimeSettings
-	meta       map[string]string
-	tags       []TagUpsert
-	appList    []AppListEntry
-	pending    []int64
-	savedBasic int
-	enrichNext int64
-	enriched   []EnrichPayload
+	rt          models.RuntimeSettings
+	meta        map[string]string
+	setMetaErr  error
+	tags        []TagUpsert
+	appList     []AppListEntry
+	pending     []int64
+	savedBasic  int
+	enrichNext  int64
+	enriched    []EnrichPayload
+	recordedErr []int64
 }
 
 func (f *fakeCrawlerStore) GetRuntimeSettings(context.Context) (models.RuntimeSettings, error) {
@@ -151,6 +157,9 @@ func (f *fakeCrawlerStore) GetMetadata(_ context.Context, k string) (string, boo
 	return v, ok, nil
 }
 func (f *fakeCrawlerStore) SetMetadata(_ context.Context, k, v string) error {
+	if f.setMetaErr != nil {
+		return f.setMetaErr
+	}
 	f.meta[k] = v
 	return nil
 }
@@ -183,7 +192,10 @@ func (f *fakeCrawlerStore) SaveEnrichedTitle(_ context.Context, p EnrichPayload)
 	f.enriched = append(f.enriched, p)
 	return nil
 }
-func (f *fakeCrawlerStore) RecordTitleError(context.Context, int64, string) error { return nil }
+func (f *fakeCrawlerStore) RecordTitleError(_ context.Context, appid int64, _ string) error {
+	f.recordedErr = append(f.recordedErr, appid)
+	return nil
+}
 
 func TestWorkerPhasesEndToEnd(t *testing.T) {
 	ctx := context.Background()
@@ -279,5 +291,255 @@ func TestWorkerPhasesEndToEnd(t *testing.T) {
 	ep := store.enriched[0]
 	if ep.DeckCategory != "verified" || len(ep.RelatedApps) != 1 || len(ep.SimilarAppIDs) != 1 || len(ep.Achievements) != 1 || len(ep.PatchNotes) != 1 {
 		t.Fatalf("incomplete enrichment payload: %+v", ep)
+	}
+}
+
+func TestParsersHardeningStripHTMLToStringDateClampAndCaps(t *testing.T) {
+	// StripHTML must strip tags BEFORE html.UnescapeString so escaped brackets survive.
+	if got := StripHTML("<p>Press &lt;space&gt; to <b>jump</b> &amp; dodge</p>"); got != "Press <space> to jump & dodge" {
+		t.Fatalf("StripHTML order bug: got %q", got)
+	}
+
+	// toString must reject maps and slices.
+	if got := toString(map[string]any{"a": 1}); got != "" {
+		t.Fatalf("expected empty string for map, got %q", got)
+	}
+	if got := toString([]any{"a", "b"}); got != "" {
+		t.Fatalf("expected empty string for slice, got %q", got)
+	}
+	if got := toString(42); got != "42" {
+		t.Fatalf("expected scalar int converted, got %q", got)
+	}
+
+	// ParseReleaseDate clamps years to [1970, 2100].
+	if d := ParseReleaseDate("1800년 1월 1일", false); d != nil {
+		t.Fatalf("expected pre-1970 KO date rejected, got %v", d)
+	}
+	if d := ParseReleaseDate("2150년 1월 1일", false); d != nil {
+		t.Fatalf("expected post-2100 KO date rejected, got %v", d)
+	}
+	if d := ParseReleaseDate("1 Jan, 1965", false); d != nil {
+		t.Fatalf("expected pre-1970 EN date rejected, got %v", d)
+	}
+	if d := ParseReleaseDate("2200-01-01", false); d != nil {
+		t.Fatalf("expected post-2100 EN date rejected, got %v", d)
+	}
+	if d := ParseReleaseDate(int64(99999999999), false); d != nil {
+		t.Fatalf("expected post-2100 unix date rejected, got %v", d)
+	}
+	if d := ParseReleaseDate(map[string]any{"bad": true}, false); d != nil {
+		t.Fatalf("expected map release date rejected, got %v", d)
+	}
+
+	// RelatedApps cap (100).
+	dlcs := make([]any, 150)
+	for i := range dlcs {
+		dlcs[i] = float64(1000 + i)
+	}
+	_, related := ParseAppDetails(10, map[string]any{"name": "Game", "dlc": dlcs}, nil)
+	if len(related) != MaxRelatedApps {
+		t.Fatalf("expected RelatedApps capped at %d, got %d", MaxRelatedApps, len(related))
+	}
+}
+
+func TestSplitBackoffTrackersAndResponseCaps(t *testing.T) {
+	ctx := context.Background()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/appdetails":
+			w.WriteHeader(http.StatusTooManyRequests)
+		case "/IStoreService/GetTagList/v1/":
+			_ = json.NewEncoder(w).Encode(map[string]any{"response": map[string]any{"tags": []any{}}})
+		case "/saleaction/ajaxgetdeckappcompatibilityreport":
+			// > 4 MiB response must be rejected on default endpoints.
+			_, _ = w.Write([]byte(`{"pad":"`))
+			_, _ = w.Write(bytes.Repeat([]byte("a"), defaultMaxSteamResponseBytes+100))
+			_, _ = w.Write([]byte(`"}`))
+		case "/IStoreService/GetAppList/v1/":
+			// > 4 MiB response is allowed on GetAppList (32 MiB cap).
+			_, _ = w.Write([]byte(`{"response":{"apps":[],"have_more_results":false,"last_appid":0,"pad":"`))
+			_, _ = w.Write(bytes.Repeat([]byte("a"), defaultMaxSteamResponseBytes+100))
+			_, _ = w.Write([]byte(`"}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := config.Default()
+	cfg.SteamWebAPIKey = "KEY"
+	noSleep := func(context.Context, time.Duration) error { return nil }
+	sfBackoff := NewBackoffTracker(time.Second, 60*time.Second, func(time.Duration) time.Duration { return 0 })
+	apiBackoff := NewBackoffTracker(time.Second, 60*time.Second, func(time.Duration) time.Duration { return 0 })
+	client := NewSteamClient(cfg, nil,
+		WithSteamHTTPClient(srv.Client()),
+		WithSteamBases(srv.URL, srv.URL),
+		WithSteamSleepFn(noSleep),
+		WithSteamMaxRetries(1),
+		WithSteamLimiters(NewTokenBucketLimiter(1, nil, noSleep), NewTokenBucketLimiter(1, nil, noSleep), nil),
+		WithSteamBackoffs(sfBackoff, apiBackoff),
+	)
+
+	// Storefront 429 increments StorefrontBackoff.consecutive429.
+	if _, err := client.GetAppDetails(ctx, 1, "english", "us"); !errors.Is(err, ErrSteamRateLimit) {
+		t.Fatalf("expected ErrSteamRateLimit, got %v", err)
+	}
+	// API 200 OK must NOT reset StorefrontBackoff.
+	if _, err := client.GetTagList(ctx, "english"); err != nil {
+		t.Fatalf("GetTagList failed: %v", err)
+	}
+	sfBackoff.mu.Lock()
+	consec := sfBackoff.consecutive429
+	sfBackoff.mu.Unlock()
+	if consec != 1 {
+		t.Fatalf("expected StorefrontBackoff.consecutive429 == 1 after API 200 OK, got %d", consec)
+	}
+
+	// Default 4 MiB cap rejects oversized storefront payload.
+	if _, err := client.GetDeckCompatibility(ctx, 1); !errors.Is(err, ErrSteamAPI) {
+		t.Fatalf("expected default 4 MiB cap error, got %v", err)
+	}
+	// GetAppList 32 MiB cap accepts > 4 MiB payload.
+	if _, _, _, err := client.GetAppList(ctx, nil, 0, 50); err != nil {
+		t.Fatalf("expected GetAppList to accept >4 MiB payload, got %v", err)
+	}
+}
+
+type crawlerCountRC struct {
+	r    io.Reader
+	read int64
+}
+
+func (c *crawlerCountRC) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.read += int64(n)
+	return n, err
+}
+func (c *crawlerCountRC) Close() error { return nil }
+
+type crawlerRT func(*http.Request) (*http.Response, error)
+
+func (f crawlerRT) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestCrawlerTransientErrorNoPoisonCursorGuardAndCaps(t *testing.T) {
+	// 1. Non-200 drain capped at 64 KiB.
+	rc := &crawlerCountRC{r: bytes.NewReader(bytes.Repeat([]byte("Z"), 256*1024))}
+	cfg := config.Default()
+	cfg.SteamWebAPIKey = "KEY"
+	noSleep := func(context.Context, time.Duration) error { return nil }
+	drainClient := NewSteamClient(cfg, nil,
+		WithSteamHTTPClient(&http.Client{
+			Transport: crawlerRT(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusInternalServerError, Header: make(http.Header), Body: rc}, nil
+			}),
+		}),
+		WithSteamSleepFn(noSleep),
+		WithSteamMaxRetries(1),
+		WithSteamLimiters(NewTokenBucketLimiter(1, nil, noSleep), NewTokenBucketLimiter(1, nil, noSleep), nil),
+	)
+	if _, err := drainClient.GetStoreBrowseItems(context.Background(), []int64{1, 2}, "US", "english"); !errors.Is(err, ErrSteamTransient) {
+		t.Fatalf("expected ErrSteamTransient on 500, got %v", err)
+	}
+	if rc.read != maxSteamErrorBodyBytes {
+		t.Fatalf("expected non-200 drain capped at %d bytes, got %d", maxSteamErrorBodyBytes, rc.read)
+	}
+
+	// 2. syncBasicBatch on transient 5xx must return (0, err) without poisoning all 50 appids.
+	store500 := &fakeCrawlerStore{
+		rt:      models.RuntimeSettings{CrawlerEnabled: true, StorefrontDelayMS: 1},
+		meta:    map[string]string{"last_tag_sync_at": time.Now().UTC().Format(time.RFC3339Nano), "last_app_list_sync_at": time.Now().UTC().Format(time.RFC3339Nano)},
+		pending: []int64{1, 2, 3, 4, 5},
+	}
+	w500 := NewWorker(store500, drainClient, cfg)
+	if n, err := w500.syncBasicBatch(context.Background()); !errors.Is(err, ErrSteamTransient) || n != 0 {
+		t.Fatalf("expected (0, ErrSteamTransient), got n=%d err=%v", n, err)
+	}
+	if len(store500.recordedErr) != 0 {
+		t.Fatalf("transient 5xx must not poison appids via RecordTitleError, recorded=%v", store500.recordedErr)
+	}
+
+	// 3. maybeSyncAppList guards haveMore && nextLast <= lastAppID and checks SetMetadata errors.
+	srvStuck := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"response": map[string]any{
+				"apps":              []any{map[string]any{"appid": 100, "name": "Game"}},
+				"have_more_results": true,
+				"last_appid":        100,
+			},
+		})
+	}))
+	defer srvStuck.Close()
+
+	stuckClient := NewSteamClient(cfg, nil,
+		WithSteamHTTPClient(srvStuck.Client()),
+		WithSteamBases(srvStuck.URL, srvStuck.URL),
+		WithSteamSleepFn(noSleep),
+		WithSteamLimiters(NewTokenBucketLimiter(1, nil, noSleep), NewTokenBucketLimiter(1, nil, noSleep), nil),
+	)
+	stuckStore := &fakeCrawlerStore{
+		rt:   models.RuntimeSettings{CrawlerEnabled: true},
+		meta: map[string]string{"app_list_last_appid": "100"},
+	}
+	wStuck := NewWorker(stuckStore, stuckClient, cfg)
+	if _, err := wStuck.maybeSyncAppList(context.Background()); err == nil {
+		t.Fatal("expected error when haveMore=true and nextLast <= lastAppID")
+	}
+	if stuckStore.meta["app_list_last_appid"] != "100" {
+		t.Fatalf("stuck cursor should not be cleared, got %q", stuckStore.meta["app_list_last_appid"])
+	}
+
+	metaErrStore := &fakeCrawlerStore{
+		rt:         models.RuntimeSettings{CrawlerEnabled: true},
+		meta:       map[string]string{},
+		setMetaErr: errors.New("db write error"),
+	}
+	wMetaErr := NewWorker(metaErrStore, stuckClient, cfg)
+	if _, err := wMetaErr.maybeSyncAppList(context.Background()); err == nil {
+		t.Fatal("expected SetMetadata error to propagate")
+	}
+
+	// 4. EnrichTitle caps Reviews (100) and Achievements (500) and aborts on ctx cancellation.
+	bigRevs := make([]any, 130)
+	for i := range bigRevs {
+		bigRevs[i] = map[string]any{"recommendationid": fmt.Sprintf("r-%d", i), "language": "english", "review": "ok"}
+	}
+	bigAch := make([]any, 600)
+	for i := range bigAch {
+		bigAch[i] = map[string]any{"name": fmt.Sprintf("ACH_%d", i), "displayName": "A"}
+	}
+	srvBig := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/appdetails":
+			_ = json.NewEncoder(w).Encode(map[string]any{"10": map[string]any{"success": true, "data": map[string]any{"name": "Big"}}})
+		case "/IUserReviewsService/GetAppReviews/v1/":
+			_ = json.NewEncoder(w).Encode(map[string]any{"response": map[string]any{"query_summary": map[string]any{}, "reviews": bigRevs}})
+		case "/ISteamUserStats/GetSchemaForGame/v2/":
+			_ = json.NewEncoder(w).Encode(map[string]any{"game": map[string]any{"availableGameStats": map[string]any{"achievements": bigAch}}})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{})
+		}
+	}))
+	defer srvBig.Close()
+
+	bigClient := NewSteamClient(cfg, nil,
+		WithSteamHTTPClient(srvBig.Client()),
+		WithSteamBases(srvBig.URL, srvBig.URL),
+		WithSteamSleepFn(noSleep),
+		WithSteamLimiters(NewTokenBucketLimiter(1, nil, noSleep), NewTokenBucketLimiter(1, nil, noSleep), nil),
+	)
+	bigStore := &fakeCrawlerStore{meta: map[string]string{}}
+	wBig := NewWorker(bigStore, bigClient, cfg)
+	if err := wBig.EnrichTitle(context.Background(), 10); err != nil {
+		t.Fatalf("EnrichTitle failed: %v", err)
+	}
+	if len(bigStore.enriched) != 1 || len(bigStore.enriched[0].Reviews) != MaxReviews || len(bigStore.enriched[0].Achievements) != MaxAchievements {
+		t.Fatalf("expected capped reviews=%d achievements=%d, got reviews=%d achievements=%d",
+			MaxReviews, MaxAchievements, len(bigStore.enriched[0].Reviews), len(bigStore.enriched[0].Achievements))
+	}
+
+	cctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := wBig.EnrichTitle(cctx, 10); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected EnrichTitle to return context.Canceled, got %v", err)
 	}
 }

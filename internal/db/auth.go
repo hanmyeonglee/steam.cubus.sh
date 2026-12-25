@@ -12,6 +12,41 @@ import (
 	"steam.cubus.sh/internal/models"
 )
 
+const (
+	sqlGetUserSession = `
+		SELECT s.token_hash, s.user_id::text, s.csrf_token, s.expires_at, s.created_at,
+		       u.id::text, u.username, u.status, u.created_at, u.updated_at
+		FROM user_sessions s
+		JOIN users u ON u.id = s.user_id
+		WHERE s.token_hash = $1 AND s.expires_at > NOW()
+	`
+	sqlGetActiveAccessToken = `
+		SELECT t.id::text, t.family_id::text, t.access_token_hash, t.refresh_token_hash, t.client_id, t.user_id::text,
+		       t.scope, t.resource, t.access_expires_at, t.refresh_expires_at, t.rotated_at, t.revoked_at, t.created_at,
+		       u.id::text, u.username, u.status, u.created_at, u.updated_at
+		FROM oauth_tokens t
+		JOIN users u ON u.id = t.user_id
+		WHERE t.access_token_hash = $1 AND t.revoked_at IS NULL AND t.access_expires_at > NOW()
+	`
+	sqlRotateLookupOwner = `
+		SELECT user_id::text
+		FROM oauth_tokens
+		WHERE refresh_token_hash = $1
+	`
+	sqlRotateLockUser = `
+		SELECT id::text, username, status, created_at, updated_at
+		FROM users
+		WHERE id = $1::uuid
+		FOR SHARE
+	`
+	sqlRotateConsumeToken = `
+		UPDATE oauth_tokens
+		SET rotated_at = NOW(), revoked_at = NOW()
+		WHERE refresh_token_hash = $1 AND client_id = $2 AND revoked_at IS NULL AND refresh_expires_at IS NOT NULL AND refresh_expires_at > NOW()
+		RETURNING id::text, family_id::text, client_id, user_id::text, scope, resource
+	`
+)
+
 func isUniqueViolation(err error) bool {
 	var pgErr *pgconn.PgError
 	return errors.As(err, &pgErr) && pgErr.Code == "23505"
@@ -20,7 +55,7 @@ func isUniqueViolation(err error) bool {
 // CreateUser inserts a new user record. Returns models.ErrConflict on duplicate username.
 func (d *Database) CreateUser(ctx context.Context, username, passwordHash, status string) (models.User, error) {
 	var u models.User
-	err := d.pool.QueryRow(ctx, `
+	err := d.QueryRow(ctx, `
 		INSERT INTO users (username, password_hash, status)
 		VALUES ($1, $2, $3)
 		RETURNING id::text, username, password_hash, status, created_at, updated_at
@@ -34,7 +69,7 @@ func (d *Database) CreateUser(ctx context.Context, username, passwordHash, statu
 // GetUserByUsername fetches a user by normalized username.
 func (d *Database) GetUserByUsername(ctx context.Context, username string) (models.User, error) {
 	var u models.User
-	err := d.pool.QueryRow(ctx, `
+	err := d.QueryRow(ctx, `
 		SELECT id::text, username, password_hash, status, created_at, updated_at
 		FROM users
 		WHERE username = $1
@@ -52,7 +87,7 @@ func (d *Database) GetUserByID(ctx context.Context, id string) (models.User, err
 		return models.User{}, models.ErrNotFound
 	}
 	var u models.User
-	err := d.pool.QueryRow(ctx, `
+	err := d.QueryRow(ctx, `
 		SELECT id::text, username, password_hash, status, created_at, updated_at
 		FROM users
 		WHERE id = $1::uuid
@@ -70,14 +105,14 @@ func (d *Database) ListUsers(ctx context.Context, statusFilter string) ([]models
 		err  error
 	)
 	if statusFilter != "" {
-		rows, err = d.pool.Query(ctx, `
+		rows, err = d.Query(ctx, `
 			SELECT id::text, username, status, created_at, updated_at
 			FROM users
 			WHERE status = $1
 			ORDER BY created_at ASC
 		`, statusFilter)
 	} else {
-		rows, err = d.pool.Query(ctx, `
+		rows, err = d.Query(ctx, `
 			SELECT id::text, username, status, created_at, updated_at
 			FROM users
 			ORDER BY created_at ASC
@@ -106,7 +141,7 @@ func (d *Database) ApproveUser(ctx context.Context, id string) (models.User, err
 		return models.User{}, models.ErrNotFound
 	}
 	var u models.User
-	err := d.pool.QueryRow(ctx, `
+	err := d.QueryRow(ctx, `
 		UPDATE users
 		SET status = 'active', updated_at = NOW()
 		WHERE id = $1::uuid
@@ -124,13 +159,11 @@ func (d *Database) DenyUser(ctx context.Context, id string) (models.User, error)
 	if !ok {
 		return models.User{}, models.ErrNotFound
 	}
-	tx, err := d.pool.Begin(ctx)
+	tx, err := d.Begin(ctx)
 	if err != nil {
 		return models.User{}, err
 	}
-	defer func() {
-		_ = tx.Rollback(ctx)
-	}()
+	defer RollbackTx(ctx, tx)
 
 	var u models.User
 	err = tx.QueryRow(ctx, `
@@ -161,13 +194,11 @@ func (d *Database) DenyUser(ctx context.Context, id string) (models.User, error)
 
 // CreateUserSession stores a hashed web session token after atomically verifying the user is still active.
 func (d *Database) CreateUserSession(ctx context.Context, sess models.UserSession) error {
-	tx, err := d.pool.Begin(ctx)
+	tx, err := d.Begin(ctx)
 	if err != nil {
 		return err
 	}
-	defer func() {
-		_ = tx.Rollback(ctx)
-	}()
+	defer RollbackTx(ctx, tx)
 
 	var status string
 	err = tx.QueryRow(ctx, `SELECT status FROM users WHERE id = $1::uuid FOR SHARE`, sess.UserID).Scan(&status)
@@ -191,15 +222,9 @@ func (d *Database) CreateUserSession(ctx context.Context, sess models.UserSessio
 func (d *Database) GetUserSession(ctx context.Context, tokenHash []byte) (models.UserSession, models.User, error) {
 	var sess models.UserSession
 	var u models.User
-	err := d.pool.QueryRow(ctx, `
-		SELECT s.token_hash, s.user_id::text, s.csrf_token, s.expires_at, s.created_at,
-		       u.id::text, u.username, u.password_hash, u.status, u.created_at, u.updated_at
-		FROM user_sessions s
-		JOIN users u ON u.id = s.user_id
-		WHERE s.token_hash = $1 AND s.expires_at > NOW()
-	`, tokenHash).Scan(
+	err := d.QueryRow(ctx, sqlGetUserSession, tokenHash).Scan(
 		&sess.TokenHash, &sess.UserID, &sess.CSRFToken, &sess.ExpiresAt, &sess.CreatedAt,
-		&u.ID, &u.Username, &u.PasswordHash, &u.Status, &u.CreatedAt, &u.UpdatedAt,
+		&u.ID, &u.Username, &u.Status, &u.CreatedAt, &u.UpdatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return models.UserSession{}, models.User{}, models.ErrNotFound
@@ -209,7 +234,7 @@ func (d *Database) GetUserSession(ctx context.Context, tokenHash []byte) (models
 
 // DeleteUserSession deletes a session by hashed token.
 func (d *Database) DeleteUserSession(ctx context.Context, tokenHash []byte) error {
-	_, err := d.pool.Exec(ctx, `DELETE FROM user_sessions WHERE token_hash = $1`, tokenHash)
+	_, err := d.Exec(ctx, `DELETE FROM user_sessions WHERE token_hash = $1`, tokenHash)
 	return err
 }
 
@@ -231,7 +256,7 @@ func (d *Database) CreateOAuthClient(ctx context.Context, c models.OAuthClient) 
 	if err != nil {
 		return err
 	}
-	_, err = d.pool.Exec(ctx, `
+	_, err = d.Exec(ctx, `
 		INSERT INTO oauth_clients (client_id, client_name, redirect_uris, grant_types, response_types, token_endpoint_auth_method)
 		VALUES ($1, $2, $3::jsonb, $4::jsonb, $5::jsonb, $6)
 	`, c.ClientID, c.ClientName, string(redirectsJSON), string(grantsJSON), string(respTypesJSON), c.TokenEndpointAuthMethod)
@@ -242,7 +267,7 @@ func (d *Database) CreateOAuthClient(ctx context.Context, c models.OAuthClient) 
 func (d *Database) GetOAuthClient(ctx context.Context, clientID string) (models.OAuthClient, error) {
 	var c models.OAuthClient
 	var redirectsRaw, grantsRaw, respTypesRaw []byte
-	err := d.pool.QueryRow(ctx, `
+	err := d.QueryRow(ctx, `
 		SELECT client_id, client_name, redirect_uris, grant_types, response_types, token_endpoint_auth_method, created_at, last_used_at
 		FROM oauth_clients
 		WHERE client_id = $1
@@ -270,7 +295,7 @@ func (d *Database) GetOAuthClient(ctx context.Context, clientID string) (models.
 
 // TouchOAuthClient updates last_used_at on an OAuth client.
 func (d *Database) TouchOAuthClient(ctx context.Context, clientID string) error {
-	_, err := d.pool.Exec(ctx, `UPDATE oauth_clients SET last_used_at = NOW() WHERE client_id = $1`, clientID)
+	_, err := d.Exec(ctx, `UPDATE oauth_clients SET last_used_at = NOW() WHERE client_id = $1`, clientID)
 	return err
 }
 
@@ -280,7 +305,7 @@ func (d *Database) CreateOAuthAuthCode(ctx context.Context, code models.OAuthAut
 	if method == "" {
 		method = "S256"
 	}
-	_, err := d.pool.Exec(ctx, `
+	_, err := d.Exec(ctx, `
 		INSERT INTO oauth_auth_codes (code_hash, family_id, client_id, user_id, redirect_uri, scope, resource, code_challenge, code_challenge_method, expires_at)
 		VALUES ($1, $2::uuid, $3, $4::uuid, $5, $6, $7, $8, $9, $10)
 	`, code.CodeHash, code.FamilyID, code.ClientID, code.UserID, code.RedirectURI, code.Scope, code.Resource, code.CodeChallenge, method, code.ExpiresAt)
@@ -290,13 +315,11 @@ func (d *Database) CreateOAuthAuthCode(ctx context.Context, code models.OAuthAut
 // ConsumeOAuthAuthCode atomically marks an authorization code as used.
 // If the code was already used, it marks the family compromised and revokes all tokens in that family.
 func (d *Database) ConsumeOAuthAuthCode(ctx context.Context, codeHash []byte) (models.OAuthAuthCode, error) {
-	tx, err := d.pool.Begin(ctx)
+	tx, err := d.Begin(ctx)
 	if err != nil {
 		return models.OAuthAuthCode{}, err
 	}
-	defer func() {
-		_ = tx.Rollback(ctx)
-	}()
+	defer RollbackTx(ctx, tx)
 
 	var code models.OAuthAuthCode
 	err = tx.QueryRow(ctx, `
@@ -342,13 +365,11 @@ func (d *Database) ConsumeOAuthAuthCode(ctx context.Context, codeHash []byte) (m
 // CreateOAuthToken persists a newly minted access/refresh token pair after atomically verifying
 // both that the user is still active and that the auth-code family has not been replayed.
 func (d *Database) CreateOAuthToken(ctx context.Context, tok models.OAuthToken) error {
-	tx, err := d.pool.Begin(ctx)
+	tx, err := d.Begin(ctx)
 	if err != nil {
 		return err
 	}
-	defer func() {
-		_ = tx.Rollback(ctx)
-	}()
+	defer RollbackTx(ctx, tx)
 
 	var status string
 	err = tx.QueryRow(ctx, `SELECT status FROM users WHERE id = $1::uuid FOR SHARE`, tok.UserID).Scan(&status)
@@ -391,17 +412,10 @@ func (d *Database) CreateOAuthToken(ctx context.Context, tok models.OAuthToken) 
 func (d *Database) GetActiveAccessToken(ctx context.Context, accessTokenHash []byte) (models.OAuthToken, models.User, error) {
 	var tok models.OAuthToken
 	var u models.User
-	err := d.pool.QueryRow(ctx, `
-		SELECT t.id::text, t.family_id::text, t.access_token_hash, t.refresh_token_hash, t.client_id, t.user_id::text,
-		       t.scope, t.resource, t.access_expires_at, t.refresh_expires_at, t.rotated_at, t.revoked_at, t.created_at,
-		       u.id::text, u.username, u.password_hash, u.status, u.created_at, u.updated_at
-		FROM oauth_tokens t
-		JOIN users u ON u.id = t.user_id
-		WHERE t.access_token_hash = $1 AND t.revoked_at IS NULL AND t.access_expires_at > NOW()
-	`, accessTokenHash).Scan(
+	err := d.QueryRow(ctx, sqlGetActiveAccessToken, accessTokenHash).Scan(
 		&tok.ID, &tok.FamilyID, &tok.AccessTokenHash, &tok.RefreshTokenHash, &tok.ClientID, &tok.UserID,
 		&tok.Scope, &tok.Resource, &tok.AccessExpiresAt, &tok.RefreshExpiresAt, &tok.RotatedAt, &tok.RevokedAt, &tok.CreatedAt,
-		&u.ID, &u.Username, &u.PasswordHash, &u.Status, &u.CreatedAt, &u.UpdatedAt,
+		&u.ID, &u.Username, &u.Status, &u.CreatedAt, &u.UpdatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return models.OAuthToken{}, models.User{}, models.ErrNotFound
@@ -410,22 +424,37 @@ func (d *Database) GetActiveAccessToken(ctx context.Context, accessTokenHash []b
 }
 
 // RotateRefreshToken atomically rotates a refresh token and revokes the entire token family on reuse detection.
+// Lock order strictly matches DenyUser (users FOR SHARE -> oauth_tokens) to eliminate TOCTOU and deadlocks.
 func (d *Database) RotateRefreshToken(ctx context.Context, refreshHash []byte, clientID string, next models.OAuthToken) (models.OAuthToken, models.User, error) {
-	tx, err := d.pool.Begin(ctx)
+	tx, err := d.Begin(ctx)
 	if err != nil {
 		return models.OAuthToken{}, models.User{}, err
 	}
-	defer func() {
-		_ = tx.Rollback(ctx)
-	}()
+	defer RollbackTx(ctx, tx)
 
+	// Step 1: Unlocked read to resolve owner user_id without acquiring oauth_tokens locks first.
+	var ownerUserID string
+	err = tx.QueryRow(ctx, sqlRotateLookupOwner, refreshHash).Scan(&ownerUserID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return models.OAuthToken{}, models.User{}, models.ErrNotFound
+	}
+	if err != nil {
+		return models.OAuthToken{}, models.User{}, err
+	}
+
+	// Step 2: Lock users row FOR SHARE before touching oauth_tokens (matches DenyUser lock order).
+	var u models.User
+	err = tx.QueryRow(ctx, sqlRotateLockUser, ownerUserID).Scan(&u.ID, &u.Username, &u.Status, &u.CreatedAt, &u.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && u.Status != models.UserStatusActive) {
+		return models.OAuthToken{}, models.User{}, models.ErrUserInactive
+	}
+	if err != nil {
+		return models.OAuthToken{}, models.User{}, err
+	}
+
+	// Step 3: Atomically consume refresh token and insert rotated successor.
 	var old models.OAuthToken
-	err = tx.QueryRow(ctx, `
-		UPDATE oauth_tokens
-		SET rotated_at = NOW(), revoked_at = NOW()
-		WHERE refresh_token_hash = $1 AND client_id = $2 AND revoked_at IS NULL AND refresh_expires_at IS NOT NULL AND refresh_expires_at > NOW()
-		RETURNING id::text, family_id::text, client_id, user_id::text, scope, resource
-	`, refreshHash, clientID).Scan(&old.ID, &old.FamilyID, &old.ClientID, &old.UserID, &old.Scope, &old.Resource)
+	err = tx.QueryRow(ctx, sqlRotateConsumeToken, refreshHash, clientID).Scan(&old.ID, &old.FamilyID, &old.ClientID, &old.UserID, &old.Scope, &old.Resource)
 	if errors.Is(err, pgx.ErrNoRows) {
 		var familyID string
 		var rotatedAt *time.Time
@@ -446,19 +475,6 @@ func (d *Database) RotateRefreshToken(ctx context.Context, refreshHash []byte, c
 	}
 	if err != nil {
 		return models.OAuthToken{}, models.User{}, err
-	}
-
-	var u models.User
-	err = tx.QueryRow(ctx, `
-		SELECT id::text, username, password_hash, status, created_at, updated_at
-		FROM users
-		WHERE id = $1::uuid
-	`, old.UserID).Scan(&u.ID, &u.Username, &u.PasswordHash, &u.Status, &u.CreatedAt, &u.UpdatedAt)
-	if err != nil {
-		return models.OAuthToken{}, models.User{}, err
-	}
-	if u.Status != models.UserStatusActive {
-		return models.OAuthToken{}, models.User{}, models.ErrUserInactive
 	}
 
 	next.FamilyID = old.FamilyID
@@ -489,7 +505,7 @@ func (d *Database) RotateRefreshToken(ctx context.Context, refreshHash []byte, c
 
 // RevokeOAuthToken revokes an access or refresh token belonging to clientID.
 func (d *Database) RevokeOAuthToken(ctx context.Context, tokenHash []byte, clientID string) error {
-	_, err := d.pool.Exec(ctx, `
+	_, err := d.Exec(ctx, `
 		UPDATE oauth_tokens
 		SET revoked_at = NOW()
 		WHERE client_id = $1 AND revoked_at IS NULL AND (access_token_hash = $2 OR refresh_token_hash = $2)
@@ -508,7 +524,7 @@ func (d *Database) ReapExpiredAuth(ctx context.Context) error {
 		    OR (c.last_used_at < NOW() - INTERVAL '90 days' AND NOT EXISTS (SELECT 1 FROM oauth_tokens t WHERE t.client_id = c.client_id AND t.revoked_at IS NULL))`,
 	}
 	for _, stmt := range stmts {
-		if _, err := d.pool.Exec(ctx, stmt); err != nil {
+		if _, err := d.Exec(ctx, stmt); err != nil {
 			return err
 		}
 	}

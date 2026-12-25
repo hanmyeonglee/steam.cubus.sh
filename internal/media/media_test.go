@@ -7,11 +7,14 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
+	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -270,5 +273,156 @@ func TestFFmpegExtractorsWhenInstalled(t *testing.T) {
 	}
 	if _, err := url.Parse("https://shared.fastly.steamstatic.com/ok.jpg"); err != nil || !strings.HasPrefix(sanitizeSuffix(".mp4"), ".") {
 		t.Fatal("unexpected helper failure")
+	}
+}
+
+func TestValidateSteamMediaURLRejectsOverlongHost(t *testing.T) {
+	overlong := "https://" + strings.Repeat("a", MaxRawHostLen+1) + ".steamstatic.com/a.jpg"
+	if _, err := ValidateSteamMediaURL(overlong); !errors.Is(err, ErrMediaSecurity) {
+		t.Fatalf("expected ErrMediaSecurity for overlong host, got %v", err)
+	}
+}
+
+func TestFFmpegHardeningAndCancellation(t *testing.T) {
+	t.Setenv("STEAM_TEST_SECRET", "SUPER_SECRET_VALUE")
+	cmd := newFFmpegCmd(context.Background(), []string{"-i", "/tmp/in.mp4", "-an", "-sn", "-dn", "/tmp/out.jpg"})
+
+	wantEnv := []string{"PATH=/usr/bin:/bin", "TMPDIR=/tmp"}
+	if !slices.Equal(cmd.Env, wantEnv) {
+		t.Fatalf("unexpected cmd.Env: got %v, want %v", cmd.Env, wantEnv)
+	}
+	if cmd.SysProcAttr == nil || !cmd.SysProcAttr.Setpgid {
+		t.Fatal("expected cmd.SysProcAttr.Setpgid == true")
+	}
+	if cmd.Cancel == nil {
+		t.Fatal("expected custom cmd.Cancel for process-group SIGKILL")
+	}
+	if cmd.WaitDelay != 3*time.Second {
+		t.Fatalf("expected cmd.WaitDelay == 3s, got %v", cmd.WaitDelay)
+	}
+
+	joined := strings.Join(cmd.Args, " ")
+	for _, flag := range []string{
+		"-threads 2",
+		"-max_alloc 67108864",
+		"-probesize 8M",
+		"-analyzeduration 5M",
+		"-protocol_whitelist file,pipe",
+		"-format_whitelist " + FFmpegFormatWhitelist,
+		"-codec_whitelist " + FFmpegCodecWhitelist,
+	} {
+		if !strings.Contains(joined, flag) {
+			t.Fatalf("missing ffmpeg hardening flag %q in %q", flag, joined)
+		}
+	}
+
+	// Canceled context must return ctx.Err() directly (never ErrMediaPermanent).
+	cctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := runFFmpeg(cctx, []string{"-version"}, time.Second, 0)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if IsPermanentMediaError(err) {
+		t.Fatalf("canceled ffmpeg must not be classified as permanent media error: %v", err)
+	}
+	if os.Getenv("STEAM_TEST_SECRET") != "SUPER_SECRET_VALUE" {
+		t.Fatal("unexpected mutation of parent env")
+	}
+}
+
+type trackingReadCloser struct {
+	r      io.Reader
+	read   int64
+	closed bool
+}
+
+func (tr *trackingReadCloser) Read(p []byte) (int, error) {
+	n, err := tr.r.Read(p)
+	tr.read += int64(n)
+	return n, err
+}
+
+func (tr *trackingReadCloser) Close() error {
+	tr.closed = true
+	return nil
+}
+
+func TestFetcherRedirectLoopEmptyHLSDrainAndCumulativeTimeout(t *testing.T) {
+	publicDNS := func(context.Context, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("104.18.0.1")}, nil
+	}
+
+	// 1. Redirect loop is marked ErrMediaPermanent.
+	fLoop := NewFetcher(2*time.Second, WithDNSResolver(publicDNS), WithHTTPClient(&http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			rec := httptest.NewRecorder()
+			if r.URL.Path == "/a.jpg" {
+				rec.Header().Set("Location", "https://shared.fastly.steamstatic.com/b.jpg")
+			} else {
+				rec.Header().Set("Location", "https://shared.fastly.steamstatic.com/a.jpg")
+			}
+			rec.WriteHeader(http.StatusFound)
+			return rec.Result(), nil
+		}),
+	}))
+	if _, _, err := fLoop.FetchBytes(context.Background(), "https://shared.fastly.steamstatic.com/a.jpg", 1024); !errors.Is(err, ErrMediaPermanent) {
+		t.Fatalf("expected ErrMediaPermanent on redirect loop, got %v", err)
+	}
+
+	// 2. Empty HLS playlist is marked ErrMediaPermanent.
+	fEmptyHLS := NewFetcher(2*time.Second, WithDNSResolver(publicDNS), WithHTTPClient(&http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			rec := httptest.NewRecorder()
+			_, _ = rec.WriteString("#EXTM3U\n#EXT-X-ENDLIST\n")
+			return rec.Result(), nil
+		}),
+	}))
+	if _, err := fEmptyHLS.FetchHLSSampleBytes(context.Background(), "https://video.fastly.steamstatic.com/empty.m3u8", 3, 1024); !errors.Is(err, ErrMediaPermanent) {
+		t.Fatalf("expected ErrMediaPermanent on empty HLS playlist, got %v", err)
+	}
+
+	// 3. Non-200 error response body is drained up to 4 KiB before Close().
+	body := &trackingReadCloser{r: bytes.NewReader(bytes.Repeat([]byte("X"), 32*1024))}
+	fDrain := NewFetcher(2*time.Second, WithDNSResolver(publicDNS), WithHTTPClient(&http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusServiceUnavailable,
+				Header:     make(http.Header),
+				Body:       body,
+			}, nil
+		}),
+	}))
+	if _, _, err := fDrain.FetchBytes(context.Background(), "https://shared.fastly.steamstatic.com/503.jpg", 1024); err == nil {
+		t.Fatal("expected error on 503 response")
+	}
+	if !body.closed {
+		t.Fatal("expected response body closed")
+	}
+	if body.read != MaxErrorDrainBytes {
+		t.Fatalf("expected exactly %d bytes drained on non-200 body, got %d", MaxErrorDrainBytes, body.read)
+	}
+
+	// 4. FetchHLSSampleBytes applies a single cumulative 2*timeout deadline.
+	fSlowHLS := NewFetcher(60*time.Millisecond, WithDNSResolver(publicDNS), WithHTTPClient(&http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path == "/master.m3u8" {
+				rec := httptest.NewRecorder()
+				_, _ = rec.WriteString("#EXTM3U\nseg1.ts\nseg2.ts\n")
+				return rec.Result(), nil
+			}
+			select {
+			case <-r.Context().Done():
+				return nil, r.Context().Err()
+			case <-time.After(100 * time.Millisecond):
+				rec := httptest.NewRecorder()
+				_, _ = rec.WriteString("DATA")
+				return rec.Result(), nil
+			}
+		}),
+	}))
+	if _, err := fSlowHLS.FetchHLSSampleBytes(context.Background(), "https://video.fastly.steamstatic.com/master.m3u8", 2, 1024); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected cumulative HLS timeout DeadlineExceeded, got %v", err)
 	}
 }

@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -36,9 +37,14 @@ const (
 	VisualEmbeddingDim = 768
 	AudioEmbeddingDim  = 512
 
-	maxResponseBytes = 16 << 20 // 16 MiB
-	maxRetryDelay    = 10 * time.Second
-	defaultAttempts  = 4
+	maxResponseBytes         = 16 << 20 // 16 MiB
+	maxErrorResponseBytes    = 16 << 10 // 16 KiB
+	maxRetryDelay            = 10 * time.Second
+	defaultAttempts          = 4
+	highPriorityMaxAttempts  = 2
+	highPriorityBackoff      = 250 * time.Millisecond
+	highPriorityCooldown     = 2 * time.Second
+	highPriorityPollInterval = 50 * time.Millisecond
 )
 
 // Priority maps to gpu-worker's PriorityLevel ("high" | "normal" | "low").
@@ -93,14 +99,19 @@ type embedResponse struct {
 
 // Client implements Embedder over HTTP against cubus.sh's centralized gpu-worker.
 type Client struct {
-	baseURL     string
-	textModel   string
-	visualModel string
-	audioModel  string
-	httpClient  *http.Client
-	maxAttempts int
-	sleepFn     func(context.Context, time.Duration) error
-	jitterFn    func() time.Duration
+	baseURL              string
+	textModel            string
+	visualModel          string
+	audioModel           string
+	httpClient           *http.Client
+	maxAttempts          int
+	sleepFn              func(context.Context, time.Duration) error
+	jitterFn             func() time.Duration
+	activeHigh           atomic.Int32
+	lastHighUnixNano     atomic.Int64
+	highPriorityCooldown time.Duration
+	nowFn                func() time.Time
+	gateSleepFn          func(context.Context, time.Duration) error
 }
 
 // Option customizes a Client (used in unit tests).
@@ -153,12 +164,15 @@ func NewClient(baseURL string, timeout time.Duration, opts ...Option) (*Client, 
 	}
 
 	c := &Client{
-		baseURL:     cleaned,
-		textModel:   "bge-m3",
-		visualModel: "siglip2",
-		audioModel:  "clap",
-		maxAttempts: defaultAttempts,
-		sleepFn:     sleepContext,
+		baseURL:              cleaned,
+		textModel:            "bge-m3",
+		visualModel:          "siglip2",
+		audioModel:           "clap",
+		maxAttempts:          defaultAttempts,
+		sleepFn:              sleepContext,
+		highPriorityCooldown: highPriorityCooldown,
+		nowFn:                time.Now,
+		gateSleepFn:          sleepContext,
 		jitterFn: func() time.Duration {
 			return time.Duration(rand.Float64() * float64(250*time.Millisecond))
 		},
@@ -233,11 +247,12 @@ func (c *Client) EmbedText(ctx context.Context, texts []string, priority Priorit
 		if len(batch) == 0 {
 			return nil
 		}
+		prio := normalizePriority(priority)
 		vecs, err := c.postEmbed(ctx, "/v1/embed/text", embedTextRequest{
 			Texts:    batch,
 			Model:    c.textModel,
-			Priority: normalizePriority(priority),
-		}, len(batch), TextEmbeddingDim)
+			Priority: prio,
+		}, prio, len(batch), TextEmbeddingDim)
 		if err != nil {
 			return err
 		}
@@ -282,11 +297,12 @@ func (c *Client) EmbedImageText(ctx context.Context, texts []string, priority Pr
 		for i, t := range texts[start:end] {
 			chunk[i] = truncateRunes(t, MaxImageTextChars)
 		}
+		prio := normalizePriority(priority)
 		vecs, err := c.postEmbed(ctx, "/v1/embed/image", embedImageRequest{
 			Texts:    chunk,
 			Model:    c.visualModel,
-			Priority: normalizePriority(priority),
-		}, len(chunk), VisualEmbeddingDim)
+			Priority: prio,
+		}, prio, len(chunk), VisualEmbeddingDim)
 		if err != nil {
 			return nil, err
 		}
@@ -313,11 +329,12 @@ func (c *Client) EmbedImages(ctx context.Context, images [][]byte, priority Prio
 		if len(batch) == 0 {
 			return nil
 		}
+		prio := normalizePriority(priority)
 		vecs, err := c.postEmbed(ctx, "/v1/embed/image", embedImageRequest{
 			ImagesB64: batch,
 			Model:     c.visualModel,
-			Priority:  normalizePriority(priority),
-		}, len(batch), VisualEmbeddingDim)
+			Priority:  prio,
+		}, prio, len(batch), VisualEmbeddingDim)
 		if err != nil {
 			return err
 		}
@@ -364,12 +381,13 @@ func (c *Client) EmbedAudioText(ctx context.Context, texts []string, priority Pr
 		for i, t := range texts[start:end] {
 			chunk[i] = truncateRunes(t, MaxAudioTextChars)
 		}
+		prio := normalizePriority(priority)
 		vecs, err := c.postEmbed(ctx, "/v1/embed/audio", embedAudioRequest{
 			Texts:      chunk,
 			SampleRate: CLAPSampleRate,
 			Model:      c.audioModel,
-			Priority:   normalizePriority(priority),
-		}, len(chunk), AudioEmbeddingDim)
+			Priority:   prio,
+		}, prio, len(chunk), AudioEmbeddingDim)
 		if err != nil {
 			return nil, err
 		}
@@ -401,12 +419,13 @@ func (c *Client) EmbedAudio(ctx context.Context, waveforms [][]byte, sampleRate 
 		if len(batch) == 0 {
 			return nil
 		}
+		prio := normalizePriority(priority)
 		vecs, err := c.postEmbed(ctx, "/v1/embed/audio", embedAudioRequest{
 			WaveformsF32B64: batch,
 			SampleRate:      sampleRate,
 			Model:           c.audioModel,
-			Priority:        normalizePriority(priority),
-		}, len(batch), AudioEmbeddingDim)
+			Priority:        prio,
+		}, prio, len(batch), AudioEmbeddingDim)
 		if err != nil {
 			return err
 		}
@@ -441,16 +460,65 @@ func (c *Client) EmbedAudio(ctx context.Context, waveforms [][]byte, sampleRate 
 	return out, nil
 }
 
-func (c *Client) postEmbed(ctx context.Context, path string, payload any, expectedCount, expectedDim int) ([][]float32, error) {
+// waitForHighPriorityClear yields background low-priority calls while live MCP calls are active or cooling down.
+func (c *Client) waitForHighPriorityClear(ctx context.Context) error {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if c.activeHigh.Load() > 0 {
+			if err := c.gateSleepFn(ctx, highPriorityPollInterval); err != nil {
+				return err
+			}
+			continue
+		}
+		lastNano := c.lastHighUnixNano.Load()
+		if lastNano > 0 && c.highPriorityCooldown > 0 {
+			elapsed := c.nowFn().Sub(time.Unix(0, lastNano))
+			if elapsed < c.highPriorityCooldown {
+				wait := c.highPriorityCooldown - elapsed
+				if wait > highPriorityPollInterval {
+					wait = highPriorityPollInterval
+				}
+				if err := c.gateSleepFn(ctx, wait); err != nil {
+					return err
+				}
+				continue
+			}
+		}
+		return nil
+	}
+}
+
+func (c *Client) postEmbed(ctx context.Context, path string, payload any, priority Priority, expectedCount, expectedDim int) ([][]float32, error) {
 	bodyBytes, err := json.Marshal(payload)
 	if err != nil {
 		return nil, fmt.Errorf("marshal gpu-worker request: %w", err)
 	}
 
+	if priority == PriorityHigh {
+		c.activeHigh.Add(1)
+		defer func() {
+			c.lastHighUnixNano.Store(c.nowFn().UnixNano())
+			c.activeHigh.Add(-1)
+		}()
+	}
+
+	attempts := c.maxAttempts
+	if priority == PriorityHigh && attempts > highPriorityMaxAttempts {
+		attempts = highPriorityMaxAttempts
+	}
+
 	endpoint := c.baseURL + path
 	var lastErr error
 
-	for attempt := range c.maxAttempts {
+	for attempt := range attempts {
+		if priority == PriorityLow {
+			if err := c.waitForHighPriorityClear(ctx); err != nil {
+				return nil, err
+			}
+		}
+
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
 		if err != nil {
 			return nil, err
@@ -465,14 +533,18 @@ func (c *Client) postEmbed(ctx context.Context, path string, payload any, expect
 				return nil, ctx.Err()
 			}
 			lastErr = fmt.Errorf("%w: %v", ErrGPUWorkerUnavailable, err)
-			delay = min(time.Duration(500<<attempt)*time.Millisecond, maxRetryDelay)
+			if priority == PriorityHigh {
+				delay = highPriorityBackoff
+			} else {
+				delay = min(time.Duration(500<<attempt)*time.Millisecond, maxRetryDelay)
+			}
 		} else {
 			status := resp.StatusCode
 			retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
-			raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
-			resp.Body.Close()
 
 			if status == http.StatusOK {
+				raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+				resp.Body.Close()
 				if readErr != nil {
 					return nil, fmt.Errorf("read gpu-worker response: %w", readErr)
 				}
@@ -489,10 +561,20 @@ func (c *Client) postEmbed(ctx context.Context, path string, payload any, expect
 				return decoded.Vectors, nil
 			}
 
+			// Bound non-200 error body reads to 16 KiB to avoid large allocations.
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorResponseBytes))
+			resp.Body.Close()
+
 			if status == http.StatusTooManyRequests || status == http.StatusServiceUnavailable || status == http.StatusGatewayTimeout {
 				lastErr = fmt.Errorf("%w (HTTP %d on %s)", ErrGPUWorkerUnavailable, status, path)
 				if retryAfter > 0 {
-					delay = retryAfter
+					if priority == PriorityHigh {
+						delay = min(retryAfter, time.Second)
+					} else {
+						delay = retryAfter
+					}
+				} else if priority == PriorityHigh {
+					delay = highPriorityBackoff
 				} else {
 					delay = min(time.Duration(500<<attempt)*time.Millisecond, maxRetryDelay)
 				}
@@ -501,10 +583,14 @@ func (c *Client) postEmbed(ctx context.Context, path string, payload any, expect
 			}
 		}
 
-		if attempt == c.maxAttempts-1 {
+		if attempt == attempts-1 {
 			break
 		}
-		if err := c.sleepFn(ctx, delay+c.jitterFn()); err != nil {
+		jitter := c.jitterFn()
+		if priority == PriorityHigh && jitter > 50*time.Millisecond {
+			jitter = 50 * time.Millisecond
+		}
+		if err := c.sleepFn(ctx, delay+jitter); err != nil {
 			return nil, err
 		}
 	}
@@ -542,6 +628,12 @@ func normalizePriority(p Priority) Priority {
 }
 
 func truncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	if len(s) <= maxRunes {
+		return s
+	}
 	r := []rune(s)
 	if len(r) <= maxRunes {
 		return s
