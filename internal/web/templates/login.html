@@ -3,71 +3,56 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="robots" content="noindex, nofollow">
-  <title>Sign in · STEAMCP</title>
-  <link rel="icon" type="image/x-icon" href="/favicon.ico">
-  <link rel="icon" type="image/png" sizes="32x32" href="/static/icons/favicon-32.png">
-  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
+  <meta name="referrer" content="no-referrer">
+  <title>Sign in — STEAMCP</title>
+  <link rel="icon" href="/favicon.ico" sizes="any">
   <link rel="stylesheet" href="/static/styles.css">
 </head>
-<body>
-  <a class="skip-link mono" href="#main-content">SKIP TO CONTENT</a>
-  <div class="signal-rail" aria-hidden="true"></div>
-
-  <header class="site-header">
-    <div class="container header-inner">
-      <div class="brand-block">
+<body class="auth">
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="topbar">
+    <div class="wrap">
+      <a class="brand" href="/" aria-label="STEAMCP home">
         <picture>
-          <source media="(prefers-color-scheme: light)" srcset="/static/icons/icon-light-128.png">
-          <img class="brand-logo" src="/static/icons/icon-dark-128.png" alt="" width="28" height="28">
+          <source srcset="/static/icons/icon-light-128.png" media="(prefers-color-scheme: light)">
+          <img src="/static/icons/icon-dark-128.png" alt="" width="28" height="28">
         </picture>
-        <a class="brand-title" href="/">STEAMCP</a>
-        <span class="brand-tag mono">AUTH</span>
-      </div>
-      <div class="header-actions">
-        <a class="btn btn-ghost btn-sm" href="/">HOME</a>
-      </div>
+        <span class="brand-name" data-text="STEAMCP">STEAMCP</span>
+      </a>
     </div>
   </header>
 
-  <main id="main-content" class="container auth-layout">
-    <section class="hud-panel auth-panel" aria-labelledby="auth-heading">
-      <div class="panel-hud-bar">
-        <div class="hud-heading-group">
-          <span class="hud-tab mono">[AUTH] SIGN IN</span>
-          <span class="hud-sublabel mono">MCP ACCESS</span>
-        </div>
+  <main id="main">
+    <div class="auth-card panel panel-bracket">
+      <div class="panel-body">
+        <p class="prompt"><b>auth</b> <span aria-hidden="true">~</span> /login</p>
+        <h1>Sign in</h1>
+        <p class="sub">Use your approved STEAMCP account to authorize MCP clients.</p>
+
+        {{if .Error}}<div class="alert alert-error" role="alert"><span class="tag">[ERR]</span><span>{{.Error}}</span></div>{{end}}
+        {{if .Notice}}<div class="alert alert-ok" role="status"><span class="tag">[OK]</span><span>{{.Notice}}</span></div>{{end}}
+
+        <form class="form" method="post" action="/login">
+          <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+          <input type="hidden" name="next" value="{{.Next}}">
+          <div class="field">
+            <label for="username">Username</label>
+            <input id="username" name="username" type="text" value="{{.Username}}" autocomplete="username" autocapitalize="none" spellcheck="false" required {{if not .Username}}autofocus{{end}}>
+          </div>
+          <div class="field">
+            <label for="password">Password</label>
+            <input id="password" name="password" type="password" autocomplete="current-password" required {{if .Username}}autofocus{{end}}>
+          </div>
+          <button class="btn btn-primary btn-block" type="submit">Sign in</button>
+        </form>
+
+        <p class="auth-alt">No account yet? <a href="/signup">Request access</a></p>
       </div>
-
-      <h1 id="auth-heading" class="auth-title">Sign in</h1>
-      <p class="auth-subtitle">Authorize MCP clients for <code>STEAMCP</code>.</p>
-      {{if .Error}}<div class="auth-alert auth-alert-error" role="alert">{{.Error}}</div>{{end}}
-      {{if .Notice}}<div class="auth-alert auth-alert-info" role="status">{{.Notice}}</div>{{end}}
-
-      <form class="auth-form" method="post" action="/login">
-        <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
-        <input type="hidden" name="next" value="{{.Next}}">
-        <div class="field-group">
-          <label class="field-label" for="username">Username</label>
-          <input class="text-input" id="username" name="username" type="text" autocomplete="username" required value="{{.Username}}">
-        </div>
-        <div class="field-group">
-          <label class="field-label" for="password">Password</label>
-          <input class="text-input" id="password" name="password" type="password" autocomplete="current-password" required>
-        </div>
-        <div class="auth-actions">
-          <button class="btn btn-primary" type="submit">Sign in</button>
-          <a class="btn btn-secondary" href="/signup">Request account</a>
-        </div>
-      </form>
-    </section>
+    </div>
   </main>
 
-  <footer class="site-footer">
-    <div class="container footer-inner">
-      <span class="mono">STEAMCP // STEAM.CUBUS.SH</span>
-      <span class="mono">AUTH</span>
-    </div>
+  <footer class="footer">
+    <div class="wrap"><p>STEAMCP · read-only Steam catalog MCP</p></div>
   </footer>
 </body>
 </html>

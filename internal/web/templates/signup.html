@@ -3,70 +3,57 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="robots" content="noindex, nofollow">
-  <title>Request Account · STEAMCP</title>
-  <link rel="icon" type="image/x-icon" href="/favicon.ico">
-  <link rel="icon" type="image/png" sizes="32x32" href="/static/icons/favicon-32.png">
-  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
+  <meta name="referrer" content="no-referrer">
+  <title>Request access — STEAMCP</title>
+  <link rel="icon" href="/favicon.ico" sizes="any">
   <link rel="stylesheet" href="/static/styles.css">
 </head>
-<body>
-  <a class="skip-link mono" href="#main-content">SKIP TO CONTENT</a>
-  <div class="signal-rail" aria-hidden="true"></div>
-
-  <header class="site-header">
-    <div class="container header-inner">
-      <div class="brand-block">
+<body class="auth">
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="topbar">
+    <div class="wrap">
+      <a class="brand" href="/" aria-label="STEAMCP home">
         <picture>
-          <source media="(prefers-color-scheme: light)" srcset="/static/icons/icon-light-128.png">
-          <img class="brand-logo" src="/static/icons/icon-dark-128.png" alt="" width="28" height="28">
+          <source srcset="/static/icons/icon-light-128.png" media="(prefers-color-scheme: light)">
+          <img src="/static/icons/icon-dark-128.png" alt="" width="28" height="28">
         </picture>
-        <a class="brand-title" href="/">STEAMCP</a>
-        <span class="brand-tag mono">AUTH</span>
-      </div>
-      <div class="header-actions">
-        <a class="btn btn-ghost btn-sm" href="/">HOME</a>
-      </div>
+        <span class="brand-name" data-text="STEAMCP">STEAMCP</span>
+      </a>
     </div>
   </header>
 
-  <main id="main-content" class="container auth-layout">
-    <section class="hud-panel auth-panel" aria-labelledby="auth-heading">
-      <div class="panel-hud-bar">
-        <div class="hud-heading-group">
-          <span class="hud-tab mono">[AUTH] REQUEST</span>
-          <span class="hud-sublabel mono">APPROVAL REQUIRED</span>
-        </div>
+  <main id="main">
+    <div class="auth-card panel panel-bracket">
+      <div class="panel-body">
+        <p class="prompt"><b>auth</b> <span aria-hidden="true">~</span> /signup</p>
+        <h1>Request access</h1>
+        <p class="sub">New accounts stay pending until an administrator approves them.</p>
+
+        {{if .Error}}<div class="alert alert-error" role="alert"><span class="tag">[ERR]</span><span>{{.Error}}</span></div>{{end}}
+        {{if .Notice}}<div class="alert alert-ok" role="status"><span class="tag">[OK]</span><span>{{.Notice}}</span></div>{{end}}
+
+        <form class="form" method="post" action="/signup">
+          <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+          <div class="field">
+            <label for="username">Username</label>
+            <input id="username" name="username" type="text" value="{{.Username}}" autocomplete="username" autocapitalize="none" spellcheck="false" required minlength="3" maxlength="64" pattern="[A-Za-z0-9._\-]{3,64}" aria-describedby="username-hint" autofocus>
+            <span class="hint" id="username-hint">3–64 characters: a–z, 0–9, “.”, “_” or “-”.</span>
+          </div>
+          <div class="field">
+            <label for="password">Password</label>
+            <input id="password" name="password" type="password" autocomplete="new-password" required minlength="12" aria-describedby="password-hint">
+            <span class="hint" id="password-hint">12–128 bytes. A long passphrase works best.</span>
+          </div>
+          <button class="btn btn-primary btn-block" type="submit">Submit request</button>
+        </form>
+
+        <p class="auth-alt">Already approved? <a href="/login">Sign in</a></p>
       </div>
-
-      <h1 id="auth-heading" class="auth-title">Request Account</h1>
-      <p class="auth-subtitle">New accounts require administrator approval before signing in.</p>
-      {{if .Error}}<div class="auth-alert auth-alert-error" role="alert">{{.Error}}</div>{{end}}
-      {{if .Notice}}<div class="auth-alert auth-alert-info" role="status">{{.Notice}}</div>{{end}}
-
-      <form class="auth-form" method="post" action="/signup">
-        <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
-        <div class="field-group">
-          <label class="field-label" for="username">Username (3–64 chars: a-z, 0-9, ., _, -)</label>
-          <input class="text-input" id="username" name="username" type="text" autocomplete="username" required value="{{.Username}}">
-        </div>
-        <div class="field-group">
-          <label class="field-label" for="password">Password (12–128 bytes)</label>
-          <input class="text-input" id="password" name="password" type="password" autocomplete="new-password" required>
-        </div>
-        <div class="auth-actions">
-          <button class="btn btn-primary" type="submit">Submit request</button>
-          <a class="btn btn-secondary" href="/login">Back to sign in</a>
-        </div>
-      </form>
-    </section>
+    </div>
   </main>
 
-  <footer class="site-footer">
-    <div class="container footer-inner">
-      <span class="mono">STEAMCP // STEAM.CUBUS.SH</span>
-      <span class="mono">AUTH</span>
-    </div>
+  <footer class="footer">
+    <div class="wrap"><p>STEAMCP · read-only Steam catalog MCP</p></div>
   </footer>
 </body>
 </html>

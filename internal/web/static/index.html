@@ -1,202 +1,249 @@
-<!DOCTYPE html>
-<html lang="ko">
+<!doctype html>
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>STEAMCP</title>
-  <link rel="icon" type="image/x-icon" href="/favicon.ico">
-  <link rel="icon" type="image/png" sizes="32x32" href="/static/icons/favicon-32.png">
-  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
+  <title>STEAMCP — Steam catalog MCP server</title>
+  <meta name="description" content="STEAMCP is a read-only Model Context Protocol server for the Steam catalog: hybrid text, visual and audio search, title details, and similar-title discovery over Streamable HTTP.">
+  <meta name="theme-color" content="#0e0e11" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#f4f4f1" media="(prefers-color-scheme: light)">
+  <link rel="icon" href="/favicon.ico" sizes="any">
+  <link rel="icon" type="image/png" href="/static/icons/favicon-32.png" sizes="32x32">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png">
   <link rel="stylesheet" href="/static/styles.css">
+  <script src="/static/app.js" defer></script>
 </head>
 <body>
-  <a class="skip-link mono" href="#main-content">SKIP TO CONTENT</a>
-  <div class="signal-rail" aria-hidden="true"></div>
+  <a class="skip" href="#main">Skip to content</a>
 
-  <header class="site-header">
-    <div class="container header-inner">
-      <div class="brand-block">
-        <img id="brand-logo" class="brand-logo" src="/static/icons/icon-dark-128.png" alt="" width="28" height="28">
-        <a class="brand-title" href="/">STEAMCP</a>
-        <span class="brand-tag mono">MCP</span>
-      </div>
-      <div class="header-actions">
-        <span id="status-badge" class="status-pill status-loading mono" role="status" aria-live="polite">HEALTH // ...</span>
-        <button id="theme-btn" type="button" class="btn btn-ghost btn-sm mono" aria-pressed="false" aria-label="Toggle light or dark theme">THEME: DARK</button>
-        <button id="refresh-btn" type="button" class="btn btn-secondary btn-sm mono">REFRESH</button>
+  <header class="topbar">
+    <div class="wrap">
+      <a class="brand" href="/" aria-label="STEAMCP home">
+        <picture>
+          <source srcset="/static/icons/icon-light-128.png" media="(prefers-color-scheme: light)">
+          <img src="/static/icons/icon-dark-128.png" alt="" width="28" height="28">
+        </picture>
+        <span class="brand-name" data-text="STEAMCP">STEAMCP</span>
+      </a>
+      <nav class="nav hide-sm" aria-label="Sections">
+        <a href="#connect"><span>[01]</span> Connect</a>
+        <a href="#tools"><span>[02]</span> Tools</a>
+        <a href="#status"><span>[03]</span> Status</a>
+      </nav>
+      <div class="topbar-actions">
+        <a class="chip" href="#status" id="status-chip" data-state="unknown">
+          <span class="dot" aria-hidden="true"></span><span id="status-chip-text">Checking</span>
+        </a>
+        <a class="btn btn-sm" href="/login" id="signin-link" hidden>Sign in</a>
       </div>
     </div>
   </header>
 
-  <main id="main-content" class="container main-layout">
-    <div id="error-banner" class="error-banner is-hidden" role="alert"></div>
-
-    <!-- [01] MCP Endpoint -->
-    <section class="hud-panel" aria-label="MCP Endpoint">
-      <div class="panel-hud-bar">
-        <div class="hud-heading-group">
-          <span class="hud-tab mono">[01] MCP</span>
-          <span class="hud-sublabel mono">STREAMABLE HTTP</span>
-        </div>
-        <span id="auth-mode-badge" class="mode-badge mono">MODE // ...</span>
-      </div>
-
-      <div class="connect-grid">
-        <div class="connect-box">
-          <div class="connect-header-row">
-            <span class="connect-label mono">ENDPOINT</span>
-          </div>
-          <div class="copy-row">
-            <code id="mcp-url" class="code-line mono">https://steam.cubus.sh/mcp</code>
-            <button id="copy-url-btn" type="button" class="btn btn-accent btn-sm mono">COPY</button>
+  <main id="main">
+    <section class="hero" aria-labelledby="hero-title">
+      <div class="wrap">
+        <div>
+          <p class="prompt"><b>steamcp</b>@cubus <span aria-hidden="true">~</span> /mcp<span class="caret" aria-hidden="true">▌</span></p>
+          <h1 id="hero-title">The Steam catalog, <em>wired into your agent.</em></h1>
+          <p class="lede">STEAMCP is a read-only Model Context Protocol server. Search Steam titles by meaning, screenshots and trailer audio, pull reviews and patch notes, and find lookalikes — from any MCP client, without scraping a store page.</p>
+          <div class="hero-actions">
+            <a class="btn btn-primary" href="#connect">Connect a client</a>
+            <a class="btn" href="#status">Live status</a>
           </div>
         </div>
 
-        <div class="connect-box">
-          <div class="connect-header-row">
-            <span class="connect-label mono">CONFIG // JSON</span>
-            <button id="copy-json-btn" type="button" class="btn btn-secondary btn-sm mono">COPY</button>
+        <div class="panel panel-bracket" aria-labelledby="endpoint-label">
+          <div class="panel-head">
+            <span class="label" id="endpoint-label">MCP endpoint</span>
+            <span class="tag">[HTTP]</span>
           </div>
-          <pre id="mcp-json-snippet" class="code-block mono"></pre>
-        </div>
-      </div>
-    </section>
-
-    <!-- [02] Live System Health -->
-    <section class="hud-panel" aria-label="System health">
-      <div class="panel-hud-bar">
-        <div class="hud-heading-group">
-          <span class="hud-tab mono">[02] HEALTH</span>
-          <span class="hud-sublabel mono">TELEMETRY</span>
-        </div>
-        <span id="last-checked" class="hud-meta mono">--</span>
-      </div>
-
-      <div class="health-grid">
-        <article class="metric-card">
-          <div class="metric-head">
-            <span class="metric-label mono">DATABASE</span>
-            <span id="db-pill" class="mini-pill pill-muted mono">...</span>
-          </div>
-          <div id="db-value" class="metric-value mono">--</div>
-        </article>
-
-        <article class="metric-card">
-          <div class="metric-head">
-            <span class="metric-label mono">GPU WORKER</span>
-            <span id="gpu-pill" class="mini-pill pill-muted mono">...</span>
-          </div>
-          <div id="gpu-value" class="metric-value mono">--</div>
-        </article>
-
-        <article class="metric-card">
-          <div class="metric-head">
-            <span class="metric-label mono">RATE BUDGET</span>
-            <span id="rl-pill" class="mini-pill pill-muted mono">...</span>
-          </div>
-          <div id="rl-value" class="metric-value mono">--</div>
-          <div id="rl-track" class="progress-track" role="progressbar" aria-label="Rate budget availability" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
-            <div id="rl-bar" class="progress-fill progress-cyan"></div>
-          </div>
-          <div id="rl-sub" class="metric-sub mono">--</div>
-        </article>
-
-        <article class="metric-card">
-          <div class="metric-head">
-            <span class="metric-label mono">UPTIME</span>
-            <span id="worker-pill" class="mini-pill pill-muted mono">...</span>
-          </div>
-          <div id="uptime-value" class="metric-value mono">--</div>
-          <div id="worker-sub" class="metric-sub mono">--</div>
-        </article>
-      </div>
-    </section>
-
-    <!-- [03] Catalog Index Coverage -->
-    <section class="hud-panel" aria-label="Catalog index coverage">
-      <div class="panel-hud-bar">
-        <div class="hud-heading-group">
-          <span class="hud-tab mono">[03] INDEX</span>
-          <span class="hud-sublabel mono">COVERAGE</span>
-        </div>
-        <span id="catalog-summary-meta" class="hud-meta mono">--</span>
-      </div>
-
-      <div class="coverage-bars">
-        <div class="coverage-row">
-          <div class="coverage-row-head">
-            <span class="coverage-channel mono">TEXT · BGE-M3</span>
-            <span id="cov-text-label" class="mono">--</span>
-          </div>
-          <div id="cov-text-track" class="progress-track" role="progressbar" aria-label="Text embedding coverage" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
-            <div id="cov-text-bar" class="progress-fill progress-cyan"></div>
-          </div>
-        </div>
-
-        <div class="coverage-row">
-          <div class="coverage-row-head">
-            <span class="coverage-channel mono">VISUAL · SIGLIP 2</span>
-            <span id="cov-visual-label" class="mono">--</span>
-          </div>
-          <div id="cov-visual-track" class="progress-track" role="progressbar" aria-label="Visual embedding coverage" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
-            <div id="cov-visual-bar" class="progress-fill progress-rose"></div>
-          </div>
-        </div>
-
-        <div class="coverage-row">
-          <div class="coverage-row-head">
-            <span class="coverage-channel mono">AUDIO · CLAP</span>
-            <span id="cov-audio-label" class="mono">--</span>
-          </div>
-          <div id="cov-audio-track" class="progress-track" role="progressbar" aria-label="Audio embedding coverage" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
-            <div id="cov-audio-bar" class="progress-fill progress-amber"></div>
+          <div class="panel-body scan">
+            <div class="endpoint">
+              <code class="js-endpoint" id="endpoint-value">https://steam.cubus.sh/mcp</code>
+              <button class="btn btn-primary btn-sm" type="button" data-copy="#endpoint-value">Copy</button>
+            </div>
+            <dl class="kv">
+              <dt>Transport</dt><dd>Streamable HTTP · POST</dd>
+              <dt>Protocol</dt><dd>2025-03-26</dd>
+              <dt>Access</dt><dd id="auth-mode">Read-only · resolving auth…</dd>
+              <dt>Tools</dt><dd>5 read-only</dd>
+            </dl>
           </div>
         </div>
       </div>
     </section>
 
-    <!-- [04] MCP Tools & Cost Weights -->
-    <section class="hud-panel" aria-label="MCP tools">
-      <div class="panel-hud-bar">
-        <div class="hud-heading-group">
-          <span class="hud-tab mono">[04] TOOLS</span>
-          <span class="hud-sublabel mono">COST WEIGHTS</span>
+    <section class="section" id="connect" aria-labelledby="connect-title">
+      <div class="wrap">
+        <div class="section-head">
+          <span class="tag">[01] Connect</span>
+          <h2 id="connect-title">Three steps to a Steam-aware agent</h2>
+          <p>Any client that speaks Streamable HTTP MCP works. No SDK, no local process.</p>
         </div>
-        <span id="rate-policy-meta" class="hud-meta mono">--</span>
-      </div>
 
-      <div class="tools-grid">
-        <div class="tool-chip">
-          <code class="tool-name mono">search_titles</code>
-          <span id="cost-search_titles" class="cost-badge cost-high mono">COST 5</span>
+        <ol class="steps">
+          <li>
+            <span class="label">Step 01</span>
+            <h3>Add the endpoint</h3>
+            <p>Register <code class="js-endpoint">https://steam.cubus.sh/mcp</code> as a remote HTTP server in your MCP client.</p>
+          </li>
+          <li>
+            <span class="label">Step 02</span>
+            <h3 id="step-auth-title">Authorize if asked</h3>
+            <p id="step-auth-body">When OAuth is enabled your client opens a sign-in page; approve the <code>steam:read</code> scope once.</p>
+          </li>
+          <li>
+            <span class="label">Step 03</span>
+            <h3>Just ask</h3>
+            <p>“Find cozy farming sims with pixel art and great Korean reviews.” The agent picks the right tool.</p>
+          </li>
+        </ol>
+
+        <div class="snippets">
+          <figure class="panel">
+            <figcaption class="panel-head">
+              <span class="label">mcp.json · client config</span>
+              <button class="btn btn-sm" type="button" data-copy="#snippet-config">Copy</button>
+            </figcaption>
+<pre class="code" id="snippet-config">{
+  <span class="tok-key">"mcpServers"</span>: {
+    <span class="tok-key">"steamcp"</span>: {
+      <span class="tok-key">"type"</span>: <span class="tok-str">"http"</span>,
+      <span class="tok-key">"url"</span>: <span class="tok-str">"<span class="js-endpoint">https://steam.cubus.sh/mcp</span>"</span>
+    }
+  }
+}</pre>
+          </figure>
+          <figure class="panel">
+            <figcaption class="panel-head">
+              <span class="label">shell · list tools</span>
+              <button class="btn btn-sm" type="button" data-copy="#snippet-curl">Copy</button>
+            </figcaption>
+<pre class="code" id="snippet-curl">curl -s <span class="js-endpoint">https://steam.cubus.sh/mcp</span> \
+  -H <span class="tok-str">'Content-Type: application/json'</span> \
+  -H <span class="tok-str">'Accept: application/json, text/event-stream'</span> \
+  -d <span class="tok-str">'{"jsonrpc":"2.0","id":1,"method":"tools/list"}'</span></pre>
+          </figure>
         </div>
-        <div class="tool-chip">
-          <code class="tool-name mono">find_similar_titles</code>
-          <span id="cost-find_similar_titles" class="cost-badge cost-mid mono">COST 2</span>
+      </div>
+    </section>
+
+    <section class="section" id="tools" aria-labelledby="tools-title">
+      <div class="wrap">
+        <div class="section-head">
+          <span class="tag">[02] Tools</span>
+          <h2 id="tools-title">Five tools, all read-only</h2>
+          <p>Every call draws from one shared budget. The bracket is each tool’s cost in tokens.</p>
         </div>
-        <div class="tool-chip">
-          <code class="tool-name mono">get_title_details</code>
-          <span id="cost-get_title_details" class="cost-badge cost-low mono">COST 1</span>
+
+        <ul class="index">
+          <li>
+            <span class="tag">[<span data-cost="search_titles">05</span>]</span>
+            <code>search_titles</code>
+            <p>Hybrid search across text, visual and audio embeddings plus full-text and structured filters (tags, price, release window, reviews).</p>
+          </li>
+          <li>
+            <span class="tag">[<span data-cost="find_similar_titles">02</span>]</span>
+            <code>find_similar_titles</code>
+            <p>Lookalikes for a seed AppID or title name, fused from every search channel and Valve’s own related-app graph.</p>
+          </li>
+          <li>
+            <span class="tag">[<span data-cost="get_title_details">01</span>]</span>
+            <code>get_title_details</code>
+            <p>Full signals for one title: metadata, tags, English, Korean and negative reviews, achievements and patch notes.</p>
+          </li>
+          <li>
+            <span class="tag">[<span data-cost="inspect_title_visuals">01</span>]</span>
+            <code>inspect_title_visuals</code>
+            <p>Verified Steam CDN screenshot, GIF and header URLs plus the store link, so vision-capable clients can judge art style.</p>
+          </li>
+          <li>
+            <span class="tag">[<span data-cost="get_catalog_stats">01</span>]</span>
+            <code>get_catalog_stats</code>
+            <p>Catalog coverage and harvester state: how many titles are crawled, embedded and reviewed right now.</p>
+          </li>
+        </ul>
+        <p class="note">// Budget exhausted? <code>/mcp</code> answers 429 with Retry-After. Back off and retry.</p>
+      </div>
+    </section>
+
+    <section class="section" id="status" aria-labelledby="status-title">
+      <div class="wrap">
+        <div class="section-head">
+          <span class="tag">[03] Status</span>
+          <h2 id="status-title">Live system status</h2>
+          <p>Pulled from <a href="/api/v1/health"><code>/api/v1/health</code></a> and refreshed while this tab is visible.</p>
         </div>
-        <div class="tool-chip">
-          <code class="tool-name mono">inspect_title_visuals</code>
-          <span id="cost-inspect_title_visuals" class="cost-badge cost-low mono">COST 1</span>
+
+        <div class="panel panel-bracket">
+          <div class="status-bar" id="status-bar" data-state="unknown">
+            <div class="status-word" role="status" aria-live="polite">
+              <span class="dot" aria-hidden="true"></span><span id="status-word">CHECKING</span>
+            </div>
+            <div class="status-meta">
+              <span>checked <span id="checked-at">—</span></span>
+              <span>uptime <span id="uptime">—</span></span>
+            </div>
+            <button class="btn btn-sm" type="button" id="refresh">Refresh</button>
+          </div>
         </div>
-        <div class="tool-chip">
-          <code class="tool-name mono">get_catalog_stats</code>
-          <span id="cost-get_catalog_stats" class="cost-badge cost-low mono">COST 1</span>
+        <noscript><p class="note">// JavaScript is off. Read the raw status at <a href="/api/v1/health">/api/v1/health</a>.</p></noscript>
+
+        <div class="grid-3">
+          <section class="panel" aria-labelledby="components-title">
+            <div class="panel-head"><h3 class="label" id="components-title">Components</h3><span class="tag">[SYS]</span></div>
+            <div class="panel-body">
+              <ul class="rows">
+                <li><span class="k">database</span><span class="v state" id="c-db" data-state="unknown">—</span></li>
+                <li><span class="k">gpu_worker</span><span class="v state" id="c-gpu" data-state="unknown">—</span></li>
+                <li><span class="k">crawler</span><span class="v state" id="c-crawler" data-state="unknown">—</span></li>
+                <li><span class="k">embedder</span><span class="v state" id="c-embedder" data-state="unknown">—</span></li>
+              </ul>
+            </div>
+          </section>
+
+          <section class="panel" aria-labelledby="budget-title">
+            <div class="panel-head"><h3 class="label" id="budget-title">MCP budget</h3><span class="tag">[RL]</span></div>
+            <div class="panel-body">
+              <p class="big"><span id="rl-available">—</span> <small>/ <span id="rl-capacity">—</span> tokens free</small></p>
+              <div class="gauge" id="rl-gauge" data-state="ok" role="img" aria-label="Budget available: unknown">
+                <div class="gauge-fill" id="rl-fill"></div>
+              </div>
+              <ul class="rows">
+                <li><span class="k">load</span><span class="v state" id="rl-load" data-state="unknown">—</span></li>
+                <li><span class="k">refill</span><span class="v" id="rl-refill">—</span></li>
+                <li><span class="k">allowed / rejected</span><span class="v" id="rl-totals">—</span></li>
+              </ul>
+            </div>
+          </section>
+
+          <section class="panel" aria-labelledby="catalog-title">
+            <div class="panel-head"><h3 class="label" id="catalog-title">Catalog</h3><span class="tag">[DB]</span></div>
+            <div class="panel-body">
+              <dl class="kpis">
+                <div class="wide"><dt>Titles</dt><dd id="k-titles">—</dd></div>
+                <div><dt>Text embedded</dt><dd id="k-text">—</dd></div>
+                <div><dt>Audio embedded</dt><dd id="k-audio">—</dd></div>
+                <div><dt>Visual titles</dt><dd id="k-visual">—</dd></div>
+                <div><dt>Visual frames</dt><dd id="k-frames">—</dd></div>
+                <div><dt>Reviews</dt><dd id="k-reviews">—</dd></div>
+                <div><dt>Tags</dt><dd id="k-tags">—</dd></div>
+              </dl>
+            </div>
+          </section>
         </div>
       </div>
     </section>
   </main>
 
-  <footer class="site-footer">
-    <div class="container footer-inner">
-      <span class="mono">STEAMCP // STEAM.CUBUS.SH</span>
-      <span id="footer-meta" class="mono">POLL 15S</span>
+  <footer class="footer">
+    <div class="wrap">
+      <p>STEAMCP · read-only Steam catalog MCP · part of cubus.sh</p>
+      <nav aria-label="Machine endpoints">
+        <a href="/api/v1/health">/api/v1/health</a>
+        <a href="/healthz">/healthz</a>
+      </nav>
     </div>
   </footer>
-
-  <script type="module" src="/static/app.js"></script>
 </body>
 </html>
