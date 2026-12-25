@@ -67,11 +67,34 @@ func TestPublicEndpointsCSPAndRedaction(t *testing.T) {
 		SearchEngine:      fakeEngine{},
 		MCPHandler:        mcpPub,
 		MCPHealthStatus:   mcpPub.HealthStatus,
+		AuthStore:         auth.NewMemoryStore(),
+		OAuthServer:       auth.NewOAuthServer(auth.NewMemoryStore(), "https://steam.cubus.sh"),
+		SessionManager:    auth.NewSessionManager(auth.NewMemoryStore(), true),
+		PasswordHasher:    auth.NewPasswordHasher(1),
 		PublicBaseURL:     "https://steam.cubus.sh",
+		AllowAnonymous:    true,
 		TrustProxyHeaders: true,
 		GetCrawlerStatus:  func() models.CrawlerStatus { return models.CrawlerStatus{Phase: "idle", LastError: "secret internal err"} },
 		GetEmbedderStatus: func() models.EmbedderStatus { return models.EmbedderStatus{LastError: "secret embed err"} },
 	})
+
+	// Favicon, apple-touch-icon, and MCP icon assets are served cleanly.
+	for _, iconPath := range []string{"/favicon.ico", "/apple-touch-icon.png", "/static/icons/icon-128.png", "/static/icons/icon-dark-128.png"} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, iconPath, nil))
+		if rec.Code != http.StatusOK || rec.Body.Len() == 0 {
+			t.Fatalf("GET %s expected 200 non-empty icon, got %d len=%d", iconPath, rec.Code, rec.Body.Len())
+		}
+	}
+
+	// Option A: Auth UI and OAuth 2.1 routes return 404 when AllowAnonymous is true.
+	for _, authPath := range []string{"/login", "/signup", "/.well-known/oauth-protected-resource", "/oauth/register"} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, authPath, nil))
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("expected 404 for %s in anonymous mode, got %d", authPath, rec.Code)
+		}
+	}
 
 	// Embedded index.html (intro & health portal) and static assets carry strict CSP.
 	for _, path := range []string{"/", "/static/app.js", "/static/styles.css"} {

@@ -3,7 +3,10 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>STEAM.CUBUS.SH // MULTIMODAL STEAM MCP</title>
+  <title>STEAM.CUBUS.SH</title>
+  <link rel="icon" type="image/x-icon" href="/favicon.ico">
+  <link rel="icon" type="image/png" sizes="32x32" href="/static/icons/favicon-32.png">
+  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
   <link rel="stylesheet" href="/static/styles.css">
 </head>
 <body>
@@ -12,11 +15,12 @@
   <header class="site-header">
     <div class="container header-inner">
       <div class="brand-block">
+        <img class="brand-logo" src="/static/icons/icon-dark-128.png" alt="" width="28" height="28">
         <a class="brand-title glitch-text" href="/" data-text="STEAM.CUBUS.SH">STEAM.CUBUS.SH</a>
-        <span class="brand-subtitle mono">MULTIMODAL STEAM MCP</span>
+        <span class="brand-subtitle mono">MCP</span>
       </div>
       <div class="header-actions">
-        <span id="status-badge" class="status-pill status-loading mono">HEALTH // CHECKING...</span>
+        <span id="status-badge" class="status-pill status-loading mono">HEALTH // ...</span>
         <button id="refresh-btn" type="button" class="btn btn-secondary btn-sm mono">REFRESH</button>
       </div>
     </div>
@@ -25,39 +29,27 @@
   <main class="container main-layout">
     <div id="error-banner" class="error-banner is-hidden" role="alert"></div>
 
-    <!-- Hero: Introduction & MCP Endpoint -->
-    <section class="cyber-panel hero-panel" aria-label="Service introduction">
+    <!-- MCP Endpoint -->
+    <section class="cyber-panel hero-panel" aria-label="MCP Endpoint">
       <div class="scanline-beam" aria-hidden="true"></div>
       <div class="panel-hud-bar">
-        <span class="hud-kicker mono">MCP_GATEWAY // STREAMABLE HTTP (2025-03-26)</span>
+        <span class="hud-kicker mono">MCP // STREAMABLE HTTP</span>
         <span id="auth-mode-badge" class="mode-badge mono">MODE // ...</span>
       </div>
 
-      <h1 class="hero-title">Steam 카탈로그 3채널 멀티모달 검색 MCP 서버</h1>
-      <p class="hero-desc">
-        21만 개 이상의 Steam 게임 메타데이터·리뷰·태그에 <strong>텍스트(BGE-M3)</strong>,
-        <strong>시각(SigLIP 2)</strong>, <strong>오디오(CLAP)</strong> 임베딩을 결합해
-        AI 에이전트(Claude, Gemini, Cursor, Antigravity 등)가 자연어로 게임을 탐색·비교할 수 있는 읽기 전용 MCP 서버입니다.
-        IP별 제한 없이 글로벌 비용 총량 리밋으로 운영됩니다.
-      </p>
-
       <div class="connect-grid">
         <div class="connect-box">
-          <div class="connect-label mono">ENDPOINT URL</div>
+          <div class="connect-label mono">ENDPOINT</div>
           <div class="copy-row">
             <code id="mcp-url" class="code-line mono">https://steam.cubus.sh/mcp</code>
-            <button id="copy-url-btn" type="button" class="btn btn-accent btn-sm mono">COPY URL</button>
+            <button id="copy-url-btn" type="button" class="btn btn-accent btn-sm mono">COPY</button>
           </div>
-          <p class="connect-hint">
-            별도 회원가입이나 로그인 없이 MCP 클라이언트에 URL만 등록하면 바로 사용할 수 있습니다.
-            <span class="mono">(GET /healthz · GET /api/v1/health)</span>
-          </p>
         </div>
 
         <div class="connect-box">
           <div class="connect-header-row">
-            <span class="connect-label mono">MCP CLIENT CONFIG</span>
-            <button id="copy-json-btn" type="button" class="btn btn-secondary btn-sm mono">COPY JSON</button>
+            <span class="connect-label mono">CONFIG</span>
+            <button id="copy-json-btn" type="button" class="btn btn-secondary btn-sm mono">COPY</button>
           </div>
           <pre id="mcp-json-snippet" class="code-block mono"></pre>
         </div>
@@ -67,8 +59,8 @@
     <!-- Live System Health -->
     <section class="cyber-panel health-panel" aria-label="System health">
       <div class="panel-hud-bar">
-        <span class="hud-kicker mono">SYSTEM_HEALTH // LIVE TELEMETRY</span>
-        <span id="last-checked" class="hud-meta mono">UPDATED // --</span>
+        <span class="hud-kicker mono">HEALTH</span>
+        <span id="last-checked" class="hud-meta mono">--</span>
       </div>
 
       <div class="health-grid">
@@ -78,7 +70,6 @@
             <span id="db-pill" class="mini-pill pill-muted mono">...</span>
           </div>
           <div id="db-value" class="metric-value mono">--</div>
-          <div class="metric-sub">PostgreSQL 18 + pgvector HNSW</div>
         </article>
 
         <article class="metric-card">
@@ -87,12 +78,11 @@
             <span id="gpu-pill" class="mini-pill pill-muted mono">...</span>
           </div>
           <div id="gpu-value" class="metric-value mono">--</div>
-          <div class="metric-sub">BGE-M3 · SigLIP 2 · CLAP (장애 시 FTS 폴백)</div>
         </article>
 
         <article class="metric-card">
           <div class="metric-head">
-            <span class="metric-label mono">GLOBAL RATE BUDGET</span>
+            <span class="metric-label mono">RATE BUDGET</span>
             <span id="rl-pill" class="mini-pill pill-muted mono">...</span>
           </div>
           <div id="rl-value" class="metric-value mono">--</div>
@@ -104,7 +94,7 @@
 
         <article class="metric-card">
           <div class="metric-head">
-            <span class="metric-label mono">WORKERS &amp; UPTIME</span>
+            <span class="metric-label mono">UPTIME</span>
             <span id="worker-pill" class="mini-pill pill-muted mono">...</span>
           </div>
           <div id="uptime-value" class="metric-value mono">--</div>
@@ -116,14 +106,14 @@
     <!-- Catalog Coverage -->
     <section class="cyber-panel coverage-panel" aria-label="Catalog index coverage">
       <div class="panel-hud-bar">
-        <span class="hud-kicker mono">CATALOG_INDEX // COVERAGE</span>
+        <span class="hud-kicker mono">INDEX</span>
         <span id="catalog-summary-meta" class="hud-meta mono">--</span>
       </div>
 
       <div class="coverage-bars">
         <div class="coverage-row">
           <div class="coverage-row-head">
-            <span class="mono">TEXT CHANNEL (BGE-M3 · 1024d)</span>
+            <span class="mono">TEXT · BGE-M3</span>
             <span id="cov-text-label" class="mono">--</span>
           </div>
           <div class="progress-track">
@@ -133,7 +123,7 @@
 
         <div class="coverage-row">
           <div class="coverage-row-head">
-            <span class="mono">VISUAL CHANNEL (SIGLIP 2 · 768d)</span>
+            <span class="mono">VISUAL · SIGLIP 2</span>
             <span id="cov-visual-label" class="mono">--</span>
           </div>
           <div class="progress-track">
@@ -143,7 +133,7 @@
 
         <div class="coverage-row">
           <div class="coverage-row-head">
-            <span class="mono">AUDIO CHANNEL (CLAP · 512d)</span>
+            <span class="mono">AUDIO · CLAP</span>
             <span id="cov-audio-label" class="mono">--</span>
           </div>
           <div class="progress-track">
@@ -154,60 +144,41 @@
     </section>
 
     <!-- MCP Tools & Cost Weights -->
-    <section class="cyber-panel tools-panel" aria-label="MCP tools and cost weights">
+    <section class="cyber-panel tools-panel" aria-label="MCP tools">
       <div class="panel-hud-bar">
-        <span class="hud-kicker mono">MCP_TOOLS // GLOBAL COST WEIGHTS</span>
-        <span id="rate-policy-meta" class="hud-meta mono">NO PER-IP LIMIT</span>
+        <span class="hud-kicker mono">TOOLS</span>
+        <span id="rate-policy-meta" class="hud-meta mono">--</span>
       </div>
 
       <div class="tools-grid">
-        <article class="tool-card">
-          <div class="tool-head">
-            <code class="tool-name mono">search_titles</code>
-            <span id="cost-search_titles" class="cost-badge cost-high mono">COST 5</span>
-          </div>
-          <p class="tool-desc">텍스트·시각·오디오 3채널 벡터 + FTS + 구조화 필터(한국어, 가격, 태그, 리뷰, 플레이타임 등) 하이브리드 검색</p>
-        </article>
-
-        <article class="tool-card">
-          <div class="tool-head">
-            <code class="tool-name mono">find_similar_titles</code>
-            <span id="cost-find_similar_titles" class="cost-badge cost-mid mono">COST 2</span>
-          </div>
-          <p class="tool-desc">기준 게임(AppID 또는 제목)과 3채널 임베딩 및 Valve 유사도 그래프 기반으로 비슷한 게임 탐색</p>
-        </article>
-
-        <article class="tool-card">
-          <div class="tool-head">
-            <code class="tool-name mono">get_title_details</code>
-            <span id="cost-get_title_details" class="cost-badge cost-low mono">COST 1</span>
-          </div>
-          <p class="tool-desc">메타데이터, 태그, 영문·한국어·부정 리뷰, 도전과제 달성률, 최신 패치노트 전체 조회</p>
-        </article>
-
-        <article class="tool-card">
-          <div class="tool-head">
-            <code class="tool-name mono">inspect_title_visuals</code>
-            <span id="cost-inspect_title_visuals" class="cost-badge cost-low mono">COST 1</span>
-          </div>
-          <p class="tool-desc">검증된 Steam CDN 스크린샷·GIF·헤더 이미지 URL 목록과 Steam 스토어 링크 반환 (URL 전용)</p>
-        </article>
-
-        <article class="tool-card">
-          <div class="tool-head">
-            <code class="tool-name mono">get_catalog_stats</code>
-            <span id="cost-get_catalog_stats" class="cost-badge cost-low mono">COST 1</span>
-          </div>
-          <p class="tool-desc">카탈로그 총 게임 수, 채널별 임베딩 커버리지, 백그라운드 크롤러·임베더 상태 요약</p>
-        </article>
+        <div class="tool-chip">
+          <code class="tool-name mono">search_titles</code>
+          <span id="cost-search_titles" class="cost-badge cost-high mono">COST 5</span>
+        </div>
+        <div class="tool-chip">
+          <code class="tool-name mono">find_similar_titles</code>
+          <span id="cost-find_similar_titles" class="cost-badge cost-mid mono">COST 2</span>
+        </div>
+        <div class="tool-chip">
+          <code class="tool-name mono">get_title_details</code>
+          <span id="cost-get_title_details" class="cost-badge cost-low mono">COST 1</span>
+        </div>
+        <div class="tool-chip">
+          <code class="tool-name mono">inspect_title_visuals</code>
+          <span id="cost-inspect_title_visuals" class="cost-badge cost-low mono">COST 1</span>
+        </div>
+        <div class="tool-chip">
+          <code class="tool-name mono">get_catalog_stats</code>
+          <span id="cost-get_catalog_stats" class="cost-badge cost-low mono">COST 1</span>
+        </div>
       </div>
     </section>
   </main>
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <span class="mono">STEAM.CUBUS.SH // READ-ONLY PUBLIC STEAM MCP</span>
-      <span id="footer-meta" class="mono">AUTO-REFRESH 15S</span>
+      <span class="mono">STEAM.CUBUS.SH</span>
+      <span id="footer-meta" class="mono">15S POLL</span>
     </div>
   </footer>
 

@@ -63,6 +63,7 @@ type Deps struct {
 	BearerToken         string
 	OAuthVerifier       func(ctx context.Context, rawToken string) (bool, error)
 	ResourceMetadataURL string
+	PublicBaseURL       string
 	AllowAnonymous      bool
 	GlobalLimiter       *GlobalCostLimiter
 	GetCrawlerStatus    func() models.CrawlerStatus
@@ -319,6 +320,20 @@ func (h *Handler) handleOne(ctx context.Context, req rpcRequest) (rpcResponse, b
 	id := nonNullID(req.ID)
 	switch req.Method {
 	case "initialize":
+		serverInfo := map[string]any{
+			"name":    ServerName,
+			"title":   "Steam Cubus",
+			"version": ServerVersion,
+		}
+		if base := strings.TrimRight(strings.TrimSpace(h.deps.PublicBaseURL), "/"); strings.HasPrefix(strings.ToLower(base), "https://") {
+			serverInfo["websiteUrl"] = base
+			serverInfo["icons"] = []map[string]any{
+				{"src": base + "/static/icons/icon-128.png", "mimeType": "image/png", "sizes": []string{"128x128"}},
+				{"src": base + "/static/icons/icon-512.png", "mimeType": "image/png", "sizes": []string{"512x512"}},
+				{"src": base + "/static/icons/icon-light-128.png", "mimeType": "image/png", "sizes": []string{"128x128"}, "theme": "light"},
+				{"src": base + "/static/icons/icon-dark-128.png", "mimeType": "image/png", "sizes": []string{"128x128"}, "theme": "dark"},
+			}
+		}
 		return rpcResponse{
 			JSONRPC: "2.0",
 			ID:      id,
@@ -327,10 +342,7 @@ func (h *Handler) handleOne(ctx context.Context, req rpcRequest) (rpcResponse, b
 				"capabilities": map[string]any{
 					"tools": map[string]any{"listChanged": false},
 				},
-				"serverInfo": map[string]any{
-					"name":    ServerName,
-					"version": ServerVersion,
-				},
+				"serverInfo":   serverInfo,
 				"instructions": serverInstructions,
 			},
 		}, true

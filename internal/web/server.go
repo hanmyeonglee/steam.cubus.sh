@@ -272,6 +272,7 @@ type Deps struct {
 	SessionManager    *auth.SessionManager
 	PasswordHasher    *auth.PasswordHasher
 	PublicBaseURL     string
+	AllowAnonymous    bool
 	GetCrawlerStatus  func() models.CrawlerStatus
 	GetEmbedderStatus func() models.EmbedderStatus
 	ReadLimiter       *BoundedIPRateLimiter
@@ -347,6 +348,29 @@ func NewHandler(deps Deps) http.Handler {
 			w.Header().Set("Cache-Control", "no-cache")
 		}
 		fileSrv.ServeHTTP(w, r)
+	})
+
+	faviconICO, _ := fs.ReadFile(subStatic, "icons/favicon.ico")
+	mux.HandleFunc("GET /favicon.ico", func(w http.ResponseWriter, r *http.Request) {
+		if len(faviconICO) == 0 {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "image/x-icon")
+		w.Header().Set("Cache-Control", "public, max-age=86400")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(faviconICO)
+	})
+	appleTouchIcon, _ := fs.ReadFile(subStatic, "icons/apple-touch-icon.png")
+	mux.HandleFunc("GET /apple-touch-icon.png", func(w http.ResponseWriter, r *http.Request) {
+		if len(appleTouchIcon) == 0 {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "image/png")
+		w.Header().Set("Cache-Control", "public, max-age=86400")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(appleTouchIcon)
 	})
 
 	// Healthcheck (exempt direct loopback Docker healthchecks from rate limiting).
@@ -539,21 +563,24 @@ func NewHandler(deps Deps) http.Handler {
 		writeJSON(w, http.StatusOK, stats)
 	})
 
-	// OAuth 2.1 Discovery + DCR + Token + Revoke (CORS enabled for browser MCP clients, never cookie-authenticated)
-	if deps.OAuthServer != nil {
-		prmHandler := auth.CORSMiddleware(http.HandlerFunc(deps.OAuthServer.HandleProtectedResourceMetadata))
-		mux.Handle("/.well-known/oauth-protected-resource", prmHandler)
-		mux.Handle("/.well-known/oauth-protected-resource/mcp", prmHandler)
-		mux.Handle("/.well-known/oauth-authorization-server", auth.CORSMiddleware(http.HandlerFunc(deps.OAuthServer.HandleAuthServerMetadata)))
-		mux.Handle("/oauth/register", auth.CORSMiddleware(http.HandlerFunc(deps.OAuthServer.HandleRegister)))
-		mux.Handle("/oauth/token", auth.CORSMiddleware(http.HandlerFunc(deps.OAuthServer.HandleToken)))
-		mux.Handle("/oauth/revoke", auth.CORSMiddleware(http.HandlerFunc(deps.OAuthServer.HandleRevoke)))
-	}
+	// OAuth 2.1 & Auth UI routes are disabled in anonymous public MCP mode (Option A).
+	if !deps.AllowAnonymous {
+		// OAuth 2.1 Discovery + DCR + Token + Revoke (CORS enabled for browser MCP clients, never cookie-authenticated)
+		if deps.OAuthServer != nil {
+			prmHandler := auth.CORSMiddleware(http.HandlerFunc(deps.OAuthServer.HandleProtectedResourceMetadata))
+			mux.Handle("/.well-known/oauth-protected-resource", prmHandler)
+			mux.Handle("/.well-known/oauth-protected-resource/mcp", prmHandler)
+			mux.Handle("/.well-known/oauth-authorization-server", auth.CORSMiddleware(http.HandlerFunc(deps.OAuthServer.HandleAuthServerMetadata)))
+			mux.Handle("/oauth/register", auth.CORSMiddleware(http.HandlerFunc(deps.OAuthServer.HandleRegister)))
+			mux.Handle("/oauth/token", auth.CORSMiddleware(http.HandlerFunc(deps.OAuthServer.HandleToken)))
+			mux.Handle("/oauth/revoke", auth.CORSMiddleware(http.HandlerFunc(deps.OAuthServer.HandleRevoke)))
+		}
 
-	// Cookie-authenticated Auth UI & OAuth 2.1 consent routes
-	if deps.AuthStore != nil && deps.SessionManager != nil && deps.PasswordHasher != nil {
-		ui := newAuthUI(deps)
-		ui.registerRoutes(mux)
+		// Cookie-authenticated Auth UI & OAuth 2.1 consent routes
+		if deps.AuthStore != nil && deps.SessionManager != nil && deps.PasswordHasher != nil {
+			ui := newAuthUI(deps)
+			ui.registerRoutes(mux)
+		}
 	}
 
 	var root http.Handler = mux

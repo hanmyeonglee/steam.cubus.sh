@@ -116,6 +116,7 @@ func main() {
 		BearerToken:         cfg.MCPBearerToken,
 		OAuthVerifier:       oauthServer.VerifyAccessToken,
 		ResourceMetadataURL: oauthServer.ResourceMetadataURL(),
+		PublicBaseURL:       cfg.PublicBaseURL,
 		AllowAnonymous:      cfg.MCPAllowAnonymous,
 		GlobalLimiter:       mcpLimiter,
 		GetCrawlerStatus:    crawlerWorker.Status,
@@ -138,6 +139,7 @@ func main() {
 		SessionManager:    sessionMgr,
 		PasswordHasher:    passwordHasher,
 		PublicBaseURL:     cfg.PublicBaseURL,
+		AllowAnonymous:    cfg.MCPAllowAnonymous,
 		GetCrawlerStatus:  crawlerWorker.Status,
 		GetEmbedderStatus: embedderWorker.Status,
 		TrustProxyHeaders: true,
@@ -170,6 +172,7 @@ func main() {
 			GetCrawlerStatus:         crawlerWorker.Status,
 			GetEmbedderStatus:        embedderWorker.Status,
 			OnStorefrontDelayUpdated: steamClient.SetStorefrontDelayMS,
+			DisableUsers:             cfg.MCPAllowAnonymous,
 		})
 		if err != nil {
 			slog.Error("failed to initialize internal Admin API", "err", err)

@@ -249,11 +249,11 @@ async function fetchHealth() {
 renderSnippet(currentEndpoint);
 
 el.copyUrlBtn?.addEventListener("click", () => {
-  copyText(currentEndpoint, el.copyUrlBtn, "COPY URL");
+  copyText(currentEndpoint, el.copyUrlBtn, "COPY");
 });
 
 el.copyJsonBtn?.addEventListener("click", () => {
-  copyText(el.mcpJsonSnippet?.textContent || "", el.copyJsonBtn, "COPY JSON");
+  copyText(el.mcpJsonSnippet?.textContent || "", el.copyJsonBtn, "COPY");
 });
 
 el.refreshBtn?.addEventListener("click", () => {

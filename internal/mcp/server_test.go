@@ -365,6 +365,7 @@ func TestMCPAnonymousModeAndGlobalCostLimiter(t *testing.T) {
 	lim := NewGlobalCostLimiter(2.0, 6, func() time.Time { return now })
 	h, err := NewHandler(Deps{
 		SearchEngine:   &fakeSearchEngine{},
+		PublicBaseURL:  "https://steam.cubus.sh",
 		AllowAnonymous: true,
 		GlobalLimiter:  lim,
 	})
@@ -379,6 +380,13 @@ func TestMCPAnonymousModeAndGlobalCostLimiter(t *testing.T) {
 		h.ServeHTTP(rec, req)
 		return rec
 	}
+
+	// initialize includes HTTPS serverInfo.icons + websiteUrl.
+	rInit := callFromIP("198.51.100.1", `{"jsonrpc":"2.0","id":0,"method":"initialize","params":{}}`)
+	if rInit.Code != http.StatusOK || !strings.Contains(rInit.Body.String(), "https://steam.cubus.sh/static/icons/icon-128.png") {
+		t.Fatalf("expected serverInfo.icons in initialize response, got %d %s", rInit.Code, rInit.Body.String())
+	}
+	now = now.Add(time.Second) // refill 2 tokens so bucket is full again (6)
 
 	// Anonymous call succeeds without Authorization header; search_titles costs 5 -> 1 token left.
 	r1 := callFromIP("198.51.100.1", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_titles","arguments":{"text_query":"hollow"}}}`)
@@ -399,7 +407,7 @@ func TestMCPAnonymousModeAndGlobalCostLimiter(t *testing.T) {
 	}
 
 	snap := h.HealthStatus()
-	if !snap.AllowAnonymous || snap.RateLimit.TotalAllowed != 2 || snap.RateLimit.TotalRejected != 1 || snap.RateLimit.LoadState != "saturated" {
+	if !snap.AllowAnonymous || snap.RateLimit.TotalAllowed != 3 || snap.RateLimit.TotalRejected != 1 || snap.RateLimit.LoadState != "saturated" {
 		t.Fatalf("unexpected health snapshot: %+v", snap)
 	}
 

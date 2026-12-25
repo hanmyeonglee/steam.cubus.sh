@@ -553,3 +553,51 @@ func TestAdminStatsEdgeCasesAndErrors(t *testing.T) {
 		t.Fatalf("internal error leaked in /admin/v1/stats response: %s", recErr.Body.String())
 	}
 }
+
+func TestAdminDisableUsersManifestAnd404(t *testing.T) {
+	cfg := config.Default()
+	cfg.AdminBindCIDR = "172.31.0.0/24"
+	cfg.AdminAllowCIDR = "172.31.0.2/32"
+	acfg, err := LoadConfig(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := NewHandler(HandlerDeps{
+		Config:        acfg,
+		SettingsStore: &fakeAdminStore{},
+		UserStore:     auth.NewMemoryStore(),
+		DisableUsers:  true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reqM := httptest.NewRequest(http.MethodGet, "/admin/v1/manifest", nil)
+	reqM.RemoteAddr = "172.31.0.2:43210"
+	recM := httptest.NewRecorder()
+	h.ServeHTTP(recM, reqM)
+	if recM.Code != http.StatusOK {
+		t.Fatalf("manifest failed: %d %s", recM.Code, recM.Body.String())
+	}
+	var man struct {
+		Capabilities []string          `json:"capabilities"`
+		Endpoints    map[string]string `json:"endpoints"`
+	}
+	if err := json.Unmarshal(recM.Body.Bytes(), &man); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(man.Capabilities, []string{"settings", "stats"}) {
+		t.Fatalf("expected capabilities [settings stats], got %v", man.Capabilities)
+	}
+	if _, ok := man.Endpoints["users_list"]; ok {
+		t.Fatalf("expected users_list omitted from manifest when DisableUsers=true")
+	}
+
+	reqU := httptest.NewRequest(http.MethodGet, "/admin/v1/users", nil)
+	reqU.RemoteAddr = "172.31.0.2:43210"
+	recU := httptest.NewRecorder()
+	h.ServeHTTP(recU, reqU)
+	if recU.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for /admin/v1/users when DisableUsers=true, got %d", recU.Code)
+	}
+}
