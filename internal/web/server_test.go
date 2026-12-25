@@ -828,23 +828,29 @@ func TestWebAndMCPConventions(t *testing.T) {
 	if err := json.Unmarshal(recCard.Body.Bytes(), &card); err != nil {
 		t.Fatalf("invalid server-card JSON: %v", err)
 	}
-	if card.ServerInfo.Name != mcp.ServerName || card.ServerInfo.Title != "STEAMCP" || card.ServerInfo.Version != mcp.ServerVersion ||
-		card.ProtocolVersion != mcp.ProtocolVersion ||
-		card.Transport.Type != "streamable-http" || card.Transport.URL != customBase+"/mcp" ||
-		card.Authentication.Mode != "public" ||
-		card.DocumentationURL != customBase+"/llms.txt" ||
-		card.HealthURL != customBase+"/api/v1/health" ||
-		len(card.Tools) != 5 {
-		t.Fatalf("unexpected server-card payload: %+v", card)
+	if card.Schema != serverCardSchemaURL ||
+		card.Name != "sh.cubus.steam/steamcp" ||
+		card.Title != "STEAMCP" ||
+		card.Version != mcp.ServerVersion ||
+		card.WebsiteURL != customBase ||
+		len(card.Remotes) != 1 ||
+		card.Remotes[0].Type != "streamable-http" ||
+		card.Remotes[0].URL != customBase+"/mcp" ||
+		len(card.Remotes[0].SupportedProtocolVersions) == 0 ||
+		card.Capabilities.Extensions[mcp.SkillsExtensionID] == nil {
+		t.Fatalf("unexpected SEP-2127 server-card payload: %+v", card)
 	}
-	gotCosts := make(map[string]int, len(card.Tools))
-	for _, tool := range card.Tools {
-		gotCosts[tool.Name] = tool.Cost
+	// Per SEP-2127, server cards must not bake a static tools array.
+	var rawCard map[string]any
+	if err := json.Unmarshal(recCard.Body.Bytes(), &rawCard); err != nil {
+		t.Fatal(err)
 	}
-	for name, wantCost := range mcp.ToolCosts {
-		if gotCosts[name] != wantCost {
-			t.Fatalf("server-card tool %q expected cost %d, got %d", name, wantCost, gotCosts[name])
-		}
+	if _, hasStaticTools := rawCard["tools"]; hasStaticTools {
+		t.Fatalf("SEP-2127 server-card must not embed static tools list: %s", recCard.Body.String())
+	}
+	authMeta, _ := card.Meta["sh.cubus/authentication"].(map[string]any)
+	if authMeta["mode"] != "public" || card.Meta["sh.cubus/documentationUrl"] != customBase+"/llms.txt" || card.Meta["sh.cubus/healthUrl"] != customBase+"/api/v1/health" {
+		t.Fatalf("unexpected server-card _meta: %+v", card.Meta)
 	}
 
 	// CORS preflight OPTIONS -> 204; POST -> 405.
@@ -877,8 +883,10 @@ func TestWebAndMCPConventions(t *testing.T) {
 	if err := json.Unmarshal(recOAuthCard.Body.Bytes(), &oauthCard); err != nil {
 		t.Fatal(err)
 	}
-	if oauthCard.Transport.URL != "https://steam.cubus.sh/mcp" || oauthCard.Authentication.Mode != "oauth2" ||
-		oauthCard.Authentication.ResourceMetadataURL != "https://steam.cubus.sh/.well-known/oauth-protected-resource" {
+	oauthMeta, _ := oauthCard.Meta["sh.cubus/authentication"].(map[string]any)
+	if len(oauthCard.Remotes) != 1 || oauthCard.Remotes[0].URL != "https://steam.cubus.sh/mcp" ||
+		oauthMeta["mode"] != "oauth2" ||
+		oauthMeta["resourceMetadataUrl"] != "https://steam.cubus.sh/.well-known/oauth-protected-resource" {
 		t.Fatalf("unexpected oauth2 server-card: %+v", oauthCard)
 	}
 	recOAuthLLMs := httptest.NewRecorder()

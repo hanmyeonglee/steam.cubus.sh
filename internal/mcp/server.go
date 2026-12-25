@@ -21,7 +21,8 @@ import (
 )
 
 const (
-	ProtocolVersion              = "2025-03-26"
+	ProtocolVersion              = "2025-11-25"
+	LatestProtocolVersion        = "2026-07-28"
 	ServerName                   = "steamcp"
 	ServerVersion                = "0.1.0"
 	MinMCPTokenLen               = 16
@@ -36,21 +37,56 @@ const (
 	maxReflectedNameRunes        = 64
 )
 
+// SupportedProtocolVersions lists MCP protocol revisions accepted by /mcp in newest-first order.
+var SupportedProtocolVersions = []string{
+	"2026-07-28",
+	"2025-11-25",
+	"2025-06-18",
+	"2025-03-26",
+}
+
+func isSupportedProtocolVersion(v string) bool {
+	for _, s := range SupportedProtocolVersions {
+		if v == s {
+			return true
+		}
+	}
+	return false
+}
+
+func negotiateProtocolVersion(requested, fallback string) string {
+	cleaned := strings.TrimSpace(requested)
+	if isSupportedProtocolVersion(cleaned) {
+		return cleaned
+	}
+	return fallback
+}
+
+// ToolAnnotations declares MCP behavioral hints so clients can auto-approve read-only tools.
+type ToolAnnotations struct {
+	Title           string `json:"title,omitempty"`
+	ReadOnlyHint    bool   `json:"readOnlyHint"`
+	DestructiveHint bool   `json:"destructiveHint"`
+	IdempotentHint  bool   `json:"idempotentHint"`
+	OpenWorldHint   bool   `json:"openWorldHint"`
+}
+
 // ToolDescriptor describes an MCP tool for both tools/list and public discovery documents.
 type ToolDescriptor struct {
-	Name        string         `json:"name"`
-	Description string         `json:"description"`
-	Cost        int            `json:"-"`
-	InputSchema map[string]any `json:"inputSchema"`
+	Name         string           `json:"name"`
+	Title        string           `json:"title,omitempty"`
+	Description  string           `json:"description"`
+	Cost         int              `json:"-"`
+	InputSchema  map[string]any   `json:"inputSchema"`
+	OutputSchema map[string]any   `json:"outputSchema,omitempty"`
+	Annotations  *ToolAnnotations `json:"annotations,omitempty"`
 }
 
 const serverInstructions = "Steam catalog multimodal discovery engine for steam.cubus.sh. " +
-	"Search workflow: (1) clarify user preferences/constraints first; " +
-	"(2) when a reference title is known, prefer find_similar_titles with channels=['text','visual','audio'] and include_valve_graph=true; " +
-	"(3) use search_titles combining text_query + structured filters, add visual_query for art style/atmosphere or indie discovery, " +
-	"and add audio_query ONLY when music/sound/audio mood is explicitly requested (omit audio_query for purely mechanical queries to avoid genre drift); " +
-	"(4) verify top candidates with get_title_details (reviews/achievements/patch notes) and inspect_title_visuals (verified Steam CDN image URLs + store link) before recommending; " +
-	"if your client environment has image-fetching or browser tools, open the returned Steam CDN screenshot/GIF URLs directly to inspect art style and UI; otherwise rely on visual_query/reviews and include the screenshot/store links for the user."
+	"Load the bundled `steamcp-discovery` skill (skill://steamcp-discovery/SKILL.md) for the full 4-phase workflow (clarify + web research -> multi-angle recall -> review/visual verification -> structured recommendation). " +
+	"Quick rules: prefer find_similar_titles when a reference title is known; use visual_query for art style/atmosphere; " +
+	"add audio_query ONLY when music/sound mood is explicitly requested (omit for purely mechanical queries); " +
+	"always verify finalists with get_title_details and inspect_title_visuals."
 
 // ValidateBearerToken checks optional MCP_BEARER_TOKEN (empty = disabled fail-closed).
 func ValidateBearerToken(raw string) (string, error) {
@@ -186,8 +222,9 @@ type contentBlock struct {
 }
 
 type callToolResult struct {
-	Content []contentBlock `json:"content"`
-	IsError bool           `json:"isError,omitempty"`
+	Content           []contentBlock `json:"content"`
+	StructuredContent any            `json:"structuredContent,omitempty"`
+	IsError           bool           `json:"isError,omitempty"`
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -282,6 +319,15 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	reqProto := strings.TrimSpace(r.Header.Get("MCP-Protocol-Version"))
+	if reqProto != "" {
+		if !isSupportedProtocolVersion(reqProto) {
+			writeRPCError(w, r.Method, http.StatusBadRequest, -32600, "Unsupported MCP-Protocol-Version header")
+			return
+		}
+		w.Header().Set("MCP-Protocol-Version", reqProto)
+	}
+
 	// Shed saturated bursts before allocating up to MaxMCPRequestBodyBytes.
 	if !h.checkPreReadAdmission(w, r.Method) {
 		return
@@ -313,8 +359,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Support JSON-RPC batch or single request.
+	// Support JSON-RPC batch only for legacy 2025-03-26 / unversioned clients (removed in 2025-06-18).
 	if trimmed[0] == '[' {
+		if reqProto != "" && reqProto != "2025-03-26" {
+			writeRPCError(w, r.Method, http.StatusBadRequest, -32600, "JSON-RPC batching was removed in MCP 2025-06-18; send individual requests")
+			return
+		}
 		var batch []rpcRequest
 		if err := json.Unmarshal(trimmed, &batch); err != nil || len(batch) == 0 {
 			if !h.enforceGlobalLimit(w, r.Method, 1) {
@@ -437,30 +487,42 @@ func (h *Handler) handleOne(ctx context.Context, req rpcRequest) (rpcResponse, b
 	id := nonNullID(req.ID)
 	switch req.Method {
 	case "initialize":
-		serverInfo := map[string]any{
-			"name":    ServerName,
-			"title":   "STEAMCP",
-			"version": ServerVersion,
+		var initParams struct {
+			ProtocolVersion string `json:"protocolVersion"`
 		}
-		if base := strings.TrimRight(strings.TrimSpace(h.deps.PublicBaseURL), "/"); strings.HasPrefix(strings.ToLower(base), "https://") {
-			serverInfo["websiteUrl"] = base
-			serverInfo["icons"] = []map[string]any{
-				{"src": base + "/static/icons/icon-128.png", "mimeType": "image/png", "sizes": []string{"128x128"}},
-				{"src": base + "/static/icons/icon-512.png", "mimeType": "image/png", "sizes": []string{"512x512"}},
-				{"src": base + "/static/icons/icon-light-128.png", "mimeType": "image/png", "sizes": []string{"128x128"}, "theme": "light"},
-				{"src": base + "/static/icons/icon-dark-128.png", "mimeType": "image/png", "sizes": []string{"128x128"}, "theme": "dark"},
-			}
+		if len(req.Params) > 0 {
+			_ = json.Unmarshal(req.Params, &initParams)
 		}
+		negotiated := negotiateProtocolVersion(initParams.ProtocolVersion, ProtocolVersion)
 		return rpcResponse{
 			JSONRPC: "2.0",
 			ID:      id,
 			Result: map[string]any{
-				"protocolVersion": ProtocolVersion,
-				"capabilities": map[string]any{
-					"tools": map[string]any{"listChanged": false},
-				},
-				"serverInfo":   serverInfo,
-				"instructions": serverInstructions,
+				"protocolVersion": negotiated,
+				"capabilities":    h.serverCapabilities(),
+				"serverInfo":      h.serverInfo(),
+				"instructions":    serverInstructions,
+			},
+		}, true
+
+	case "server/discover":
+		var discoverParams struct {
+			Meta map[string]any `json:"_meta"`
+		}
+		if len(req.Params) > 0 {
+			_ = json.Unmarshal(req.Params, &discoverParams)
+		}
+		requested, _ := discoverParams.Meta["io.modelcontextprotocol/protocolVersion"].(string)
+		negotiated := negotiateProtocolVersion(requested, LatestProtocolVersion)
+		return rpcResponse{
+			JSONRPC: "2.0",
+			ID:      id,
+			Result: map[string]any{
+				"resultType":      "complete",
+				"protocolVersion": negotiated,
+				"capabilities":    h.serverCapabilities(),
+				"serverInfo":      h.serverInfo(),
+				"instructions":    serverInstructions,
 			},
 		}, true
 
@@ -477,6 +539,34 @@ func (h *Handler) handleOne(ctx context.Context, req rpcRequest) (rpcResponse, b
 			ID:      id,
 			Result:  cachedToolsListResult,
 		}, true
+
+	case "skills/list":
+		return rpcResponse{
+			JSONRPC: "2.0",
+			ID:      id,
+			Result:  cachedSkillsListResult,
+		}, true
+
+	case "skills/get":
+		res, rpcErr := handleSkillsGet(req.Params)
+		if rpcErr != nil {
+			return rpcResponse{JSONRPC: "2.0", ID: id, Error: rpcErr}, true
+		}
+		return rpcResponse{JSONRPC: "2.0", ID: id, Result: res}, true
+
+	case "resources/list":
+		return rpcResponse{
+			JSONRPC: "2.0",
+			ID:      id,
+			Result:  cachedResourcesListResult,
+		}, true
+
+	case "resources/read":
+		res, rpcErr := handleResourcesRead(req.Params)
+		if rpcErr != nil {
+			return rpcResponse{JSONRPC: "2.0", ID: id, Error: rpcErr}, true
+		}
+		return rpcResponse{JSONRPC: "2.0", ID: id, Result: res}, true
 
 	case "tools/call":
 		var callParams struct {
@@ -502,6 +592,34 @@ func (h *Handler) handleOne(ctx context.Context, req rpcRequest) (rpcResponse, b
 			ID:      id,
 			Error:   &rpcError{Code: -32601, Message: fmt.Sprintf("Method not found: %s", truncateLabel(req.Method, maxReflectedNameRunes))},
 		}, true
+	}
+}
+
+func (h *Handler) serverInfo() map[string]any {
+	info := map[string]any{
+		"name":    ServerName,
+		"title":   "STEAMCP",
+		"version": ServerVersion,
+	}
+	if base := strings.TrimRight(strings.TrimSpace(h.deps.PublicBaseURL), "/"); strings.HasPrefix(strings.ToLower(base), "https://") {
+		info["websiteUrl"] = base
+		info["icons"] = []map[string]any{
+			{"src": base + "/static/icons/icon-128.png", "mimeType": "image/png", "sizes": []string{"128x128"}},
+			{"src": base + "/static/icons/icon-512.png", "mimeType": "image/png", "sizes": []string{"512x512"}},
+			{"src": base + "/static/icons/icon-light-128.png", "mimeType": "image/png", "sizes": []string{"128x128"}, "theme": "light"},
+			{"src": base + "/static/icons/icon-dark-128.png", "mimeType": "image/png", "sizes": []string{"128x128"}, "theme": "dark"},
+		}
+	}
+	return info
+}
+
+func (h *Handler) serverCapabilities() map[string]any {
+	return map[string]any{
+		"tools":     map[string]any{"listChanged": false},
+		"resources": map[string]any{"subscribe": false, "listChanged": false},
+		"extensions": map[string]any{
+			SkillsExtensionID: map[string]any{},
+		},
 	}
 }
 
@@ -976,7 +1094,8 @@ func toolError(msg string) callToolResult {
 func jsonTextResult(v any) callToolResult {
 	b, _ := json.Marshal(v)
 	return callToolResult{
-		Content: []contentBlock{{Type: "text", Text: string(b)}},
+		Content:           []contentBlock{{Type: "text", Text: string(b)}},
+		StructuredContent: v,
 	}
 }
 
@@ -1071,12 +1190,24 @@ var (
 	cachedToolsListResult json.RawMessage
 )
 
+func readOnlyAnnotations(title string) *ToolAnnotations {
+	return &ToolAnnotations{
+		Title:           title,
+		ReadOnlyHint:    true,
+		DestructiveHint: false,
+		IdempotentHint:  true,
+		OpenWorldHint:   false,
+	}
+}
+
 func init() {
 	canonicalTools = []ToolDescriptor{
 		{
 			Name:        "search_titles",
+			Title:       "Search Steam Titles",
 			Cost:        CostForTool("search_titles"),
 			Description: "Hybrid 3-channel (Text, Visual, Audio) + FTS + structured filter search across Steam Titles.",
+			Annotations: readOnlyAnnotations("Search Steam Titles"),
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -1104,26 +1235,58 @@ func init() {
 					"offset":               map[string]any{"type": "integer", "minimum": 0, "maximum": search.MaxSearchOffset},
 				},
 			},
+			OutputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"total", "active_channels", "hits"},
+				"properties": map[string]any{
+					"total":           map[string]any{"type": "integer"},
+					"active_channels": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"warnings":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"hits":            map[string]any{"type": "array", "items": map[string]any{"type": "object"}},
+				},
+			},
 		},
 		{
 			Name:        "find_similar_titles",
+			Title:       "Find Similar Steam Titles",
 			Cost:        CostForTool("find_similar_titles"),
 			Description: "Find Steam Titles similar to a seed AppID or Title name across Search Channels and Valve's graph.",
+			Annotations: readOnlyAnnotations("Find Similar Steam Titles"),
 			InputSchema: map[string]any{
 				"type":     "object",
 				"required": []string{"appid_or_title"},
 				"properties": map[string]any{
-					"appid_or_title":      map[string]any{"description": "Integer Steam AppID or Title name string"},
+					"appid_or_title": map[string]any{
+						"description": "Integer Steam AppID or Title name string",
+						"oneOf": []map[string]any{
+							{"type": "integer", "minimum": 1},
+							{"type": "string", "minLength": 1, "maxLength": MaxQueryChars},
+						},
+					},
 					"channels":            map[string]any{"type": "array", "items": map[string]any{"type": "string", "enum": []string{"text", "visual", "audio"}}},
 					"include_valve_graph": map[string]any{"type": "boolean"},
 					"limit":               map[string]any{"type": "integer", "minimum": 1, "maximum": search.MaxSearchLimit},
 				},
 			},
+			OutputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"found"},
+				"properties": map[string]any{
+					"found":           map[string]any{"type": "boolean"},
+					"seed_title":      map[string]any{"type": "object"},
+					"active_channels": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"warnings":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"hits":            map[string]any{"type": "array", "items": map[string]any{"type": "object"}},
+					"error":           map[string]any{"type": "string"},
+				},
+			},
 		},
 		{
 			Name:        "get_title_details",
+			Title:       "Get Steam Title Details",
 			Cost:        CostForTool("get_title_details"),
 			Description: "Retrieve full Signals for a Steam Title: metadata, tags, EN/KO/negative reviews, achievements, patch notes.",
+			Annotations: readOnlyAnnotations("Get Steam Title Details"),
 			InputSchema: map[string]any{
 				"type":     "object",
 				"required": []string{"appid"},
@@ -1131,11 +1294,26 @@ func init() {
 					"appid": map[string]any{"type": "integer", "minimum": 1},
 				},
 			},
+			OutputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"found"},
+				"properties": map[string]any{
+					"found":        map[string]any{"type": "boolean"},
+					"appid":        map[string]any{"type": "integer"},
+					"name":         map[string]any{"type": "string"},
+					"reviews":      map[string]any{"type": "array", "items": map[string]any{"type": "object"}},
+					"patch_notes":  map[string]any{"type": "array", "items": map[string]any{"type": "object"}},
+					"achievements": map[string]any{"type": "object"},
+					"error":        map[string]any{"type": "string"},
+				},
+			},
 		},
 		{
 			Name:        "inspect_title_visuals",
+			Title:       "Inspect Steam Title Visuals",
 			Cost:        CostForTool("inspect_title_visuals"),
 			Description: "Return verified Steam CDN screenshot/GIF/header URLs and the Steam store link for a title. If your client environment can fetch/view image URLs directly, open them to inspect art style and UI.",
+			Annotations: readOnlyAnnotations("Inspect Steam Title Visuals"),
 			InputSchema: map[string]any{
 				"type":     "object",
 				"required": []string{"appid"},
@@ -1144,14 +1322,41 @@ func init() {
 					"max_images": map[string]any{"type": "integer", "minimum": 1, "maximum": MaxVisualImages},
 				},
 			},
+			OutputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"appid", "found", "store_url", "images_returned", "images"},
+				"properties": map[string]any{
+					"appid":           map[string]any{"type": "integer"},
+					"found":           map[string]any{"type": "boolean"},
+					"store_url":       map[string]any{"type": "string"},
+					"images_returned": map[string]any{"type": "integer"},
+					"images":          map[string]any{"type": "array", "items": map[string]any{"type": "object"}},
+					"message":         map[string]any{"type": "string"},
+				},
+			},
 		},
 		{
 			Name:        "get_catalog_stats",
+			Title:       "Get Steam Catalog Stats",
 			Cost:        CostForTool("get_catalog_stats"),
 			Description: "Return Steam catalog coverage across Signals, Search Channels, and worker telemetry.",
+			Annotations: readOnlyAnnotations("Get Steam Catalog Stats"),
 			InputSchema: map[string]any{
 				"type":       "object",
 				"properties": map[string]any{},
+			},
+			OutputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"total_titles"},
+				"properties": map[string]any{
+					"total_titles":           map[string]any{"type": "integer"},
+					"text_embedded":          map[string]any{"type": "integer"},
+					"visual_embedded_titles": map[string]any{"type": "integer"},
+					"visual_embedded_frames": map[string]any{"type": "integer"},
+					"audio_embedded":         map[string]any{"type": "integer"},
+					"reviews_count":          map[string]any{"type": "integer"},
+					"tags_count":             map[string]any{"type": "integer"},
+				},
 			},
 		},
 	}

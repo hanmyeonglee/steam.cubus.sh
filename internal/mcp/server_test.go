@@ -2,6 +2,8 @@ package mcp
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -779,5 +781,213 @@ func TestMCPMaintenancePauseDuringDailyBatch(t *testing.T) {
 	h.ServeHTTP(recOK, httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`)))
 	if recOK.Code != http.StatusOK {
 		t.Fatalf("expected 200 after maintenance ends, got %d: %s", recOK.Code, recOK.Body.String())
+	}
+}
+
+func TestMCPModernProtocolNegotiationDiscoverToolsAndSkillsSEP2640(t *testing.T) {
+	h, err := NewHandler(Deps{
+		SearchEngine:   &fakeSearchEngine{},
+		PublicBaseURL:  "https://steam.cubus.sh",
+		AllowAnonymous: true,
+	})
+	if err != nil {
+		t.Fatalf("NewHandler: %v", err)
+	}
+
+	post := func(body string, protoHeader string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(body))
+		if protoHeader != "" {
+			req.Header.Set("MCP-Protocol-Version", protoHeader)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Protocol version negotiation on initialize (2025-11-25, 2025-06-18, 2025-03-26, unknown -> default).
+	for _, tc := range []struct {
+		reqVer  string
+		wantVer string
+	}{
+		{"2026-07-28", "2026-07-28"},
+		{"2025-11-25", "2025-11-25"},
+		{"2025-06-18", "2025-06-18"},
+		{"2025-03-26", "2025-03-26"},
+		{"2099-01-01", ProtocolVersion},
+	} {
+		rec := post(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"`+tc.reqVer+`"}}`, "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("initialize(%s) status=%d body=%s", tc.reqVer, rec.Code, rec.Body.String())
+		}
+		var out struct {
+			Result struct {
+				ProtocolVersion string         `json:"protocolVersion"`
+				Capabilities    map[string]any `json:"capabilities"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		if out.Result.ProtocolVersion != tc.wantVer {
+			t.Fatalf("initialize(%s) negotiated=%q want=%q", tc.reqVer, out.Result.ProtocolVersion, tc.wantVer)
+		}
+		exts, _ := out.Result.Capabilities["extensions"].(map[string]any)
+		if exts[SkillsExtensionID] == nil || out.Result.Capabilities["resources"] == nil {
+			t.Fatalf("initialize missing SEP-2640 skills/resources capabilities: %+v", out.Result.Capabilities)
+		}
+	}
+
+	// 2. Stateless 2026-07-28 server/discover.
+	recDisc := post(`{"jsonrpc":"2.0","id":"d1","method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}`, "2026-07-28")
+	if recDisc.Code != http.StatusOK || recDisc.Header().Get("MCP-Protocol-Version") != "2026-07-28" {
+		t.Fatalf("server/discover status=%d hdr=%q body=%s", recDisc.Code, recDisc.Header().Get("MCP-Protocol-Version"), recDisc.Body.String())
+	}
+	var discOut struct {
+		Result struct {
+			ResultType      string `json:"resultType"`
+			ProtocolVersion string `json:"protocolVersion"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(recDisc.Body.Bytes(), &discOut); err != nil {
+		t.Fatal(err)
+	}
+	if discOut.Result.ResultType != "complete" || discOut.Result.ProtocolVersion != "2026-07-28" {
+		t.Fatalf("unexpected server/discover result: %+v", discOut.Result)
+	}
+
+	// 3. Invalid MCP-Protocol-Version header rejected; batching rejected on >= 2025-06-18.
+	if recBadHdr := post(`{"jsonrpc":"2.0","id":1,"method":"ping"}`, "1999-01-01"); recBadHdr.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for unsupported MCP-Protocol-Version header, got %d", recBadHdr.Code)
+	}
+	if recBatchNew := post(`[{"jsonrpc":"2.0","id":1,"method":"ping"}]`, "2025-11-25"); recBatchNew.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for JSON-RPC batch under 2025-11-25, got %d", recBatchNew.Code)
+	}
+	if recBatchLegacy := post(`[{"jsonrpc":"2.0","id":1,"method":"ping"}]`, "2025-03-26"); recBatchLegacy.Code != http.StatusOK {
+		t.Fatalf("expected 200 for JSON-RPC batch under legacy 2025-03-26, got %d", recBatchLegacy.Code)
+	}
+
+	// 4. tools/list has readOnlyHint annotations, title, outputSchema, and oneOf on appid_or_title.
+	recTools := post(`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`, "2025-11-25")
+	if recTools.Code != http.StatusOK {
+		t.Fatalf("tools/list failed: %d", recTools.Code)
+	}
+	var toolsOut struct {
+		Result struct {
+			Tools []ToolDescriptor `json:"tools"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(recTools.Body.Bytes(), &toolsOut); err != nil {
+		t.Fatal(err)
+	}
+	if len(toolsOut.Result.Tools) != 5 {
+		t.Fatalf("expected 5 tools, got %d", len(toolsOut.Result.Tools))
+	}
+	for _, tool := range toolsOut.Result.Tools {
+		if tool.Title == "" || tool.Annotations == nil || !tool.Annotations.ReadOnlyHint || tool.Annotations.DestructiveHint || !tool.Annotations.IdempotentHint {
+			t.Fatalf("tool %q missing read-only annotations/title: %+v", tool.Name, tool)
+		}
+		if tool.OutputSchema == nil || tool.OutputSchema["type"] != "object" {
+			t.Fatalf("tool %q missing object outputSchema: %+v", tool.Name, tool.OutputSchema)
+		}
+		if tool.Name == "find_similar_titles" {
+			props, _ := tool.InputSchema["properties"].(map[string]any)
+			aot, _ := props["appid_or_title"].(map[string]any)
+			oneOf, _ := aot["oneOf"].([]any)
+			if len(oneOf) != 2 {
+				t.Fatalf("find_similar_titles.appid_or_title missing oneOf: %+v", aot)
+			}
+		}
+	}
+
+	// 5. tools/call returns both content text and structuredContent.
+	recCall := post(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"search_titles","arguments":{"text_query":"hollow"}}}`, "2025-11-25")
+	if recCall.Code != http.StatusOK {
+		t.Fatalf("tools/call failed: %d %s", recCall.Code, recCall.Body.String())
+	}
+	var callOut struct {
+		Result struct {
+			Content           []contentBlock `json:"content"`
+			StructuredContent map[string]any `json:"structuredContent"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(recCall.Body.Bytes(), &callOut); err != nil {
+		t.Fatal(err)
+	}
+	if len(callOut.Result.Content) != 1 || callOut.Result.StructuredContent == nil || callOut.Result.StructuredContent["total"] != float64(1) {
+		t.Fatalf("expected both content and structuredContent, got %+v", callOut.Result)
+	}
+
+	// 6. SEP-2640 skills/list, skills/get, resources/list, and resources/read with SHA-256 digest verification.
+	recSkills := post(`{"jsonrpc":"2.0","id":4,"method":"skills/list"}`, "2026-07-28")
+	if recSkills.Code != http.StatusOK {
+		t.Fatalf("skills/list failed: %d %s", recSkills.Code, recSkills.Body.String())
+	}
+	var skillsOut struct {
+		Result struct {
+			Skills     []SkillEntry `json:"skills"`
+			TTLMs      int          `json:"ttlMs"`
+			CacheScope string       `json:"cacheScope"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(recSkills.Body.Bytes(), &skillsOut); err != nil {
+		t.Fatal(err)
+	}
+	if len(skillsOut.Result.Skills) != 1 || skillsOut.Result.TTLMs <= 0 || skillsOut.Result.CacheScope != "public" {
+		t.Fatalf("unexpected skills/list result: %+v", skillsOut.Result)
+	}
+	sk := skillsOut.Result.Skills[0]
+	if sk.URI != "skill://steamcp-discovery/SKILL.md" || sk.Frontmatter["name"] != "steamcp-discovery" || len(sk.Resources) != 3 {
+		t.Fatalf("unexpected skill entry: %+v", sk)
+	}
+
+	recGet := post(`{"jsonrpc":"2.0","id":5,"method":"skills/get","params":{"uri":"skill://steamcp-discovery/SKILL.md"}}`, "2026-07-28")
+	if recGet.Code != http.StatusOK || !strings.Contains(recGet.Body.String(), `"steamcp-discovery"`) {
+		t.Fatalf("skills/get failed: %d %s", recGet.Code, recGet.Body.String())
+	}
+	recGetMissing := post(`{"jsonrpc":"2.0","id":6,"method":"skills/get","params":{"uri":"skill://unknown/SKILL.md"}}`, "2026-07-28")
+	if recGetMissing.Code != http.StatusOK || !strings.Contains(recGetMissing.Body.String(), `"-32602"`) && !strings.Contains(recGetMissing.Body.String(), `-32602`) {
+		t.Fatalf("skills/get missing expected -32602, got %d %s", recGetMissing.Code, recGetMissing.Body.String())
+	}
+
+	recResList := post(`{"jsonrpc":"2.0","id":7,"method":"resources/list"}`, "2026-07-28")
+	if recResList.Code != http.StatusOK || !strings.Contains(recResList.Body.String(), "skill://steamcp-discovery/SKILL.md") {
+		t.Fatalf("resources/list failed: %d %s", recResList.Code, recResList.Body.String())
+	}
+
+	// Verify every file listed in skills/list manifest passes size + SHA-256 verification via resources/read.
+	for _, mf := range sk.Resources {
+		recRead := post(`{"jsonrpc":"2.0","id":8,"method":"resources/read","params":{"uri":"`+mf.URI+`"}}`, "2026-07-28")
+		if recRead.Code != http.StatusOK {
+			t.Fatalf("resources/read(%s) failed: %d %s", mf.URI, recRead.Code, recRead.Body.String())
+		}
+		var readOut struct {
+			Result struct {
+				Contents []struct {
+					URI      string `json:"uri"`
+					MimeType string `json:"mimeType"`
+					Text     string `json:"text"`
+				} `json:"contents"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal(recRead.Body.Bytes(), &readOut); err != nil {
+			t.Fatal(err)
+		}
+		if len(readOut.Result.Contents) != 1 {
+			t.Fatalf("resources/read(%s) expected 1 content block, got %d", mf.URI, len(readOut.Result.Contents))
+		}
+		got := readOut.Result.Contents[0]
+		if got.URI != mf.URI || got.MimeType != markdownMimeType || len(got.Text) != mf.Size {
+			t.Fatalf("resources/read(%s) metadata/size mismatch: got len=%d want=%d", mf.URI, len(got.Text), mf.Size)
+		}
+		sum := sha256.Sum256([]byte(got.Text))
+		wantDigest := "sha256:" + hex.EncodeToString(sum[:])
+		if wantDigest != mf.Digest {
+			t.Fatalf("resources/read(%s) digest mismatch: got=%s manifest=%s", mf.URI, wantDigest, mf.Digest)
+		}
+	}
+
+	recReadMissing := post(`{"jsonrpc":"2.0","id":9,"method":"resources/read","params":{"uri":"skill://steamcp-discovery/nope.md"}}`, "2026-07-28")
+	if recReadMissing.Code != http.StatusOK || !strings.Contains(recReadMissing.Body.String(), `-32002`) {
+		t.Fatalf("resources/read missing expected -32002, got %d %s", recReadMissing.Code, recReadMissing.Body.String())
 	}
 }

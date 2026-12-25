@@ -63,7 +63,7 @@ Example response (truncated):
 }
 ```
 
-Transport notes: `POST /mcp` accepts single requests or JSON-RPC batches (up to `20` items, `1 MiB` max body). `GET /mcp` SSE streams are disabled (`405`), and `DELETE /mcp` returns `204`. Machine-readable discovery documents are served at [`/llms.txt`](https://steam.cubus.sh/llms.txt), [`/llms-full.txt`](https://steam.cubus.sh/llms-full.txt), and [`/.well-known/mcp/server-card.json`](https://steam.cubus.sh/.well-known/mcp/server-card.json).
+Transport notes: `POST /mcp` negotiates MCP `2026-07-28`, `2025-11-25`, `2025-06-18`, and `2025-03-26` (supporting both `initialize` and stateless `server/discover`, `MCP-Protocol-Version` headers, `structuredContent`/`outputSchema`, read-only tool annotations, and `1 MiB` max body). `GET /mcp` SSE streams are disabled (`405`), and `DELETE /mcp` returns `204`. The server also ships the bundled **`steamcp-discovery`** Agent Skill via **SEP-2640 (`io.modelcontextprotocol/skills`)** (`skills/list`, `skills/get`, `resources/list`, `resources/read` over `skill://steamcp-discovery/SKILL.md`). Machine-readable discovery documents are served at [`/llms.txt`](https://steam.cubus.sh/llms.txt), [`/llms-full.txt`](https://steam.cubus.sh/llms-full.txt), and [`/.well-known/mcp/server-card.json`](https://steam.cubus.sh/.well-known/mcp/server-card.json) (SEP-2127).
 
 ## MCP Tools & Rate Budget
 

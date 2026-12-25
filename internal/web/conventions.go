@@ -48,26 +48,43 @@ type webManifestIcon struct {
 	Type  string `json:"type"`
 }
 
+const serverCardSchemaURL = "https://static.modelcontextprotocol.io/schemas/v1/server-card.schema.json"
+
 type mcpServerCard struct {
-	ServerInfo       mcpServerCardInfo      `json:"serverInfo"`
-	ProtocolVersion  string                 `json:"protocolVersion"`
-	Transport        mcpServerCardTransport `json:"transport"`
-	Authentication   mcpServerCardAuth      `json:"authentication"`
-	Tools            []mcpServerCardTool    `json:"tools"`
-	DocumentationURL string                 `json:"documentationUrl"`
-	HealthURL        string                 `json:"healthUrl"`
+	Schema       string                    `json:"$schema"`
+	Name         string                    `json:"name"`
+	Version      string                    `json:"version"`
+	Title        string                    `json:"title"`
+	Description  string                    `json:"description"`
+	WebsiteURL   string                    `json:"websiteUrl"`
+	Repository   *mcpServerCardRepository  `json:"repository,omitempty"`
+	Icons        []mcpServerCardIcon       `json:"icons,omitempty"`
+	Remotes      []mcpServerCardRemote     `json:"remotes"`
+	Capabilities mcpServerCardCapabilities `json:"capabilities"`
+	Meta         map[string]any            `json:"_meta,omitempty"`
 }
 
-type mcpServerCardInfo struct {
-	Name       string `json:"name"`
-	Title      string `json:"title"`
-	Version    string `json:"version"`
-	WebsiteURL string `json:"websiteUrl"`
+type mcpServerCardRepository struct {
+	URL string `json:"url"`
 }
 
-type mcpServerCardTransport struct {
-	Type string `json:"type"`
-	URL  string `json:"url"`
+type mcpServerCardIcon struct {
+	Src      string   `json:"src"`
+	MimeType string   `json:"mimeType,omitempty"`
+	Sizes    []string `json:"sizes,omitempty"`
+	Theme    string   `json:"theme,omitempty"`
+}
+
+type mcpServerCardRemote struct {
+	Type                      string   `json:"type"`
+	URL                       string   `json:"url"`
+	SupportedProtocolVersions []string `json:"supportedProtocolVersions,omitempty"`
+}
+
+type mcpServerCardCapabilities struct {
+	Tools      map[string]any            `json:"tools,omitempty"`
+	Resources  map[string]any            `json:"resources,omitempty"`
+	Extensions map[string]map[string]any `json:"extensions,omitempty"`
 }
 
 type mcpServerCardAuth struct {
@@ -75,12 +92,6 @@ type mcpServerCardAuth struct {
 	ResourceMetadataURL            string   `json:"resourceMetadataUrl,omitempty"`
 	AuthorizationServerMetadataURL string   `json:"authorizationServerMetadataUrl,omitempty"`
 	Scopes                         []string `json:"scopes,omitempty"`
-}
-
-type mcpServerCardTool struct {
-	Name        string `json:"name"`
-	Cost        int    `json:"cost"`
-	Description string `json:"description"`
 }
 
 // registerConventionRoutes wires standard web and AI/MCP discovery endpoints.
@@ -201,6 +212,12 @@ func buildLLMsTxt(baseURL string, allowAnonymous bool) []byte {
 	for _, t := range mcp.ToolDescriptors() {
 		fmt.Fprintf(&toolLines, "- `%s` (cost: %d): %s\n", t.Name, t.Cost, t.Description)
 	}
+	var skillLines strings.Builder
+	for _, s := range mcp.SkillEntries() {
+		name, _ := s.Frontmatter["name"].(string)
+		desc, _ := s.Frontmatter["description"].(string)
+		fmt.Fprintf(&skillLines, "- `%s` (`%s`): %s\n", name, s.URI, desc)
+	}
 
 	return []byte(fmt.Sprintf(`# STEAMCP
 
@@ -210,23 +227,27 @@ STEAMCP indexes Steam titles across full-text search, multilingual text embeddin
 
 ## Connection
 
-- MCP Endpoint: %s/mcp (Streamable HTTP, JSON-RPC 2.0 POST, protocol %s)
+- MCP Endpoint: %s/mcp (Streamable HTTP, JSON-RPC 2.0 POST, protocols %s)
 - Authentication: %s
 - Health & Telemetry: %s/api/v1/health
 
 ## MCP Tools
 
 %s
+## Agent Skills (SEP-2640 `+"`io.modelcontextprotocol/skills`"+`)
+
+%s
 ## Documentation & Discovery
 
 - [Full Reference](%s/llms-full.txt): MCP JSON-RPC 2.0 examples, search channels, filter fields, and global cost-based rate-limit policy.
-- [MCP Server Card](%s/.well-known/mcp/server-card.json): Machine-readable MCP discovery document.
+- [MCP Server Card](%s/.well-known/mcp/server-card.json): Machine-readable SEP-2127 MCP discovery document.
 - [Live Health JSON](%s/api/v1/health): Component health, catalog counts, and real-time MCP rate-limit budget.
 `,
-		baseURL, mcp.ProtocolVersion,
+		baseURL, strings.Join(mcp.SupportedProtocolVersions, ", "),
 		authSummary,
 		baseURL,
 		toolLines.String(),
+		skillLines.String(),
 		baseURL,
 		baseURL,
 		baseURL,
@@ -263,7 +284,7 @@ func buildLLMsFullTxt(baseURL string, allowAnonymous bool, burst int, refillPerS
 
 - URL: `+"`%s/mcp`"+`
 - Transport: Streamable HTTP (stateless JSON-RPC 2.0 over `+"`POST`"+`; `+"`GET`"+` SSE streams are disabled and return 405; `+"`DELETE`"+` returns 204)
-- Protocol Version: `+"`%s`"+`
+- Protocol Versions: `+"`%s`"+` (supports both `+"`initialize`"+` and stateless `+"`server/discover`"+`, plus `+"`io.modelcontextprotocol/skills`"+` SEP-2640)
 - Server Info: `+"`%s`"+` (`+"`STEAMCP`"+`) v%s
 - Max Request Body: 1 MiB (`+"`%d`"+` bytes)
 - Max Batch Size: %d JSON-RPC requests per array
@@ -379,14 +400,14 @@ All requests target `+"`POST %s/mcp`"+` with `+"`Content-Type: application/json`
 - Scope: Single global token bucket shared across all `+"`/mcp`"+` callers (no per-IP MCP limit).
 - Budget: burst capacity %d tokens, steady refill %.0f tokens/second.
 - Per-Request Costs:
-%s  - Protocol methods (`+"`initialize`"+`, `+"`ping`"+`, `+"`tools/list`"+`): 1 token
+%s  - Protocol & skill methods (`+"`initialize`"+`, `+"`server/discover`"+`, `+"`ping`"+`, `+"`tools/list`"+`, `+"`skills/list`"+`, `+"`skills/get`"+`, `+"`resources/list`"+`, `+"`resources/read`"+`): 1 token
   - JSON-RPC batches charge the sum of each request's cost upfront.
 - Throttling: When the shared budget is exhausted, `+"`/mcp`"+` responds with HTTP `+"`429 Too Many Requests`"+` and a `+"`Retry-After`"+` header (seconds). Back off and retry.
 - Live Telemetry: Inspect remaining tokens, load state (`+"`healthy`"+`, `+"`busy`"+`, `+"`saturated`"+`), and tool costs at `+"`GET %s/api/v1/health`"+`.
 `,
 		baseURL,
 		baseURL,
-		mcp.ProtocolVersion,
+		strings.Join(mcp.SupportedProtocolVersions, ", "),
 		mcp.ServerName, mcp.ServerVersion,
 		mcp.MaxMCPRequestBodyBytes,
 		mcp.MaxBatchSize,
@@ -455,32 +476,42 @@ func buildMCPServerCard(baseURL string, allowAnonymous bool) []byte {
 		authCard = mcpServerCardAuth{Mode: "public"}
 	}
 
-	descs := mcp.ToolDescriptors()
-	cardTools := make([]mcpServerCardTool, 0, len(descs))
-	for _, t := range descs {
-		cardTools = append(cardTools, mcpServerCardTool{
-			Name:        t.Name,
-			Cost:        t.Cost,
-			Description: t.Description,
-		})
-	}
+	versions := make([]string, len(mcp.SupportedProtocolVersions))
+	copy(versions, mcp.SupportedProtocolVersions)
 
 	card := mcpServerCard{
-		ServerInfo: mcpServerCardInfo{
-			Name:       mcp.ServerName,
-			Title:      "STEAMCP",
-			Version:    mcp.ServerVersion,
-			WebsiteURL: baseURL,
+		Schema:      serverCardSchemaURL,
+		Name:        "sh.cubus.steam/steamcp",
+		Version:     mcp.ServerVersion,
+		Title:       "STEAMCP",
+		Description: "Read-only multimodal Steam catalog discovery MCP server (FTS + BGE-M3 + SigLIP 2 + CLAP + Valve graph) with bundled Agent Skills.",
+		WebsiteURL:  baseURL,
+		Repository:  &mcpServerCardRepository{URL: "https://github.com/hanmyeonglee/steam.cubus.sh"},
+		Icons: []mcpServerCardIcon{
+			{Src: baseURL + "/static/icons/icon-128.png", MimeType: "image/png", Sizes: []string{"128x128"}},
+			{Src: baseURL + "/static/icons/icon-512.png", MimeType: "image/png", Sizes: []string{"512x512"}},
+			{Src: baseURL + "/static/icons/icon-light-128.png", MimeType: "image/png", Sizes: []string{"128x128"}, Theme: "light"},
+			{Src: baseURL + "/static/icons/icon-dark-128.png", MimeType: "image/png", Sizes: []string{"128x128"}, Theme: "dark"},
 		},
-		ProtocolVersion: mcp.ProtocolVersion,
-		Transport: mcpServerCardTransport{
-			Type: "streamable-http",
-			URL:  baseURL + "/mcp",
+		Remotes: []mcpServerCardRemote{
+			{
+				Type:                      "streamable-http",
+				URL:                       baseURL + "/mcp",
+				SupportedProtocolVersions: versions,
+			},
 		},
-		Authentication:   authCard,
-		Tools:            cardTools,
-		DocumentationURL: baseURL + "/llms.txt",
-		HealthURL:        baseURL + "/api/v1/health",
+		Capabilities: mcpServerCardCapabilities{
+			Tools:     map[string]any{"listChanged": false},
+			Resources: map[string]any{"subscribe": false, "listChanged": false},
+			Extensions: map[string]map[string]any{
+				mcp.SkillsExtensionID: {},
+			},
+		},
+		Meta: map[string]any{
+			"sh.cubus/authentication":   authCard,
+			"sh.cubus/documentationUrl": baseURL + "/llms.txt",
+			"sh.cubus/healthUrl":        baseURL + "/api/v1/health",
+		},
 	}
 	b, _ := json.MarshalIndent(card, "", "  ")
 	return append(b, '\n')
