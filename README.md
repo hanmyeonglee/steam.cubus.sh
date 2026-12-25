@@ -2,8 +2,6 @@
 
 Ultra-lightweight **Go 1.27** Steam catalog harvester, 3-channel multimodal discovery engine (Text, Visual, Audio), strict-CSP Web UI, and Streamable HTTP MCP server for `steam.cubus.sh`. All GPU embedding inference is delegated over internal HTTP (`GPU_WORKER_URL`) to `cubus.sh`'s centralized `infra/gpu-worker`.
 
-See [GLOSSARY.md](./GLOSSARY.md) and [docs/adr/](./docs/adr/) for core domain vocabulary and architectural decisions.
-
 ## Architecture Overview
 
 - **Single-Store PostgreSQL + `pgvector` (`internal/db/`):** Stores all relational Steam Signals (`titles`, `related_apps`, `tags`, `reviews`, `achievements`, `patch_notes`, `similar_titles`, `crawl_state`, `runtime_settings`), OAuth 2.1 + independent user management tables (`users`, `user_sessions`, `oauth_clients`, `oauth_auth_codes`, `oauth_tokens`), and three `halfvec` HNSW Search Channel tables (`title_embeddings_text` 1024d, `title_embeddings_visual` 768d, `title_embeddings_audio` 512d). Supports `DB_BROKER_URL` (under `cubus.sh`) with fallback to `DATABASE_URL` (standalone local dev) and enforces `pgxpool` max connections `<= 10`.
