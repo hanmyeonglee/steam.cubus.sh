@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>STEAMCP — Steam catalog MCP server</title>
-  <meta name="description" content="STEAMCP is a read-only Model Context Protocol server for the Steam catalog: hybrid text, visual and audio search, title details, and similar-title discovery over Streamable HTTP.">
+  <meta name="description" content="STEAMCP is a read-only Model Context Protocol server for the Steam catalog over Streamable HTTP.">
   <meta name="theme-color" content="#0e0e11" media="(prefers-color-scheme: dark)">
   <meta name="theme-color" content="#f4f4f1" media="(prefers-color-scheme: light)">
   <meta name="theme-color" content="#0e0e11">
@@ -14,12 +14,12 @@
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="STEAMCP">
   <meta property="og:title" content="STEAMCP — Steam catalog MCP server">
-  <meta property="og:description" content="STEAMCP is a read-only Model Context Protocol server for the Steam catalog: hybrid text, visual and audio search, title details, and similar-title discovery over Streamable HTTP.">
+  <meta property="og:description" content="STEAMCP is a read-only Model Context Protocol server for the Steam catalog over Streamable HTTP.">
   <meta property="og:url" content="https://steam.cubus.sh/">
   <meta property="og:image" content="https://steam.cubus.sh/static/icons/icon-512.png">
   <meta name="twitter:card" content="summary">
   <meta name="twitter:title" content="STEAMCP — Steam catalog MCP server">
-  <meta name="twitter:description" content="STEAMCP is a read-only Model Context Protocol server for the Steam catalog: hybrid text, visual and audio search, title details, and similar-title discovery over Streamable HTTP.">
+  <meta name="twitter:description" content="STEAMCP is a read-only Model Context Protocol server for the Steam catalog over Streamable HTTP.">
   <meta name="twitter:image" content="https://steam.cubus.sh/static/icons/icon-512.png">
   <link rel="icon" href="/favicon.ico" sizes="any">
   <link rel="icon" type="image/png" href="/static/icons/favicon-32.png" sizes="32x32">
@@ -39,10 +39,6 @@
         </picture>
         <span class="brand-name" data-text="STEAMCP">STEAMCP</span>
       </a>
-      <nav class="nav hide-sm" aria-label="Sections">
-        <a href="#connect"><span>[01]</span> Connect</a>
-        <a href="#status"><span>[02]</span> Status</a>
-      </nav>
       <div class="topbar-actions">
         <a class="chip" href="#status" id="status-chip" data-state="unknown">
           <span class="dot" aria-hidden="true"></span><span id="status-chip-text">Checking</span>
@@ -58,11 +54,6 @@
         <div>
           <p class="prompt"><b>steamcp</b>@cubus <span aria-hidden="true">~</span> /mcp<span class="caret" aria-hidden="true">▌</span></p>
           <h1 id="hero-title">The Steam catalog, <em>wired into your agent.</em></h1>
-          <p class="lede">Read-only Steam catalog MCP server.</p>
-          <div class="hero-actions">
-            <a class="btn btn-primary" href="#connect">Connect</a>
-            <a class="btn" href="#status">Status</a>
-          </div>
         </div>
 
         <div class="panel panel-bracket" aria-labelledby="endpoint-label">
@@ -75,21 +66,13 @@
               <code class="js-endpoint" id="endpoint-value">https://steam.cubus.sh/mcp</code>
               <button class="btn btn-primary btn-sm" type="button" data-copy="#endpoint-value">Copy</button>
             </div>
-            <dl class="kv">
-              <dt>Access</dt><dd id="auth-mode">Read-only · resolving…</dd>
-            </dl>
           </div>
         </div>
       </div>
     </section>
 
-    <section class="section" id="connect" aria-labelledby="connect-title">
+    <section class="section" id="connect" aria-label="Connect">
       <div class="wrap">
-        <div class="section-head">
-          <span class="tag">[01] Connect</span>
-          <h2 id="connect-title">Client config</h2>
-        </div>
-
         <div class="snippets">
           <figure class="panel">
             <figcaption class="panel-head">
@@ -126,80 +109,30 @@
       </div>
     </section>
 
-    <section class="section" id="status" aria-labelledby="status-title">
+    <section class="section" id="status" aria-label="Status">
       <div class="wrap">
-        <div class="section-head">
-          <span class="tag">[02] Status</span>
-          <h2 id="status-title">Live system status</h2>
-        </div>
-
         <div class="panel panel-bracket">
           <div class="status-bar" id="status-bar" data-state="unknown">
             <div class="status-word" role="status" aria-live="polite">
               <span class="dot" aria-hidden="true"></span><span id="status-word">CHECKING</span>
             </div>
             <div class="status-meta">
-              <span>checked <span id="checked-at">—</span></span>
-              <span>uptime <span id="uptime">—</span></span>
+              <span>load <span class="state" id="rl-load" data-state="unknown">—</span></span>
+              <span><span id="k-titles">—</span> titles</span>
             </div>
             <button class="btn btn-sm" type="button" id="refresh">Refresh</button>
           </div>
         </div>
         <noscript><p class="note">// JavaScript is off. Read the raw status at <a href="/api/v1/health">/api/v1/health</a>.</p></noscript>
-
-        <div class="grid-3">
-          <section class="panel" aria-labelledby="components-title">
-            <div class="panel-head"><h3 class="label" id="components-title">Components</h3><span class="tag">[SYS]</span></div>
-            <div class="panel-body">
-              <ul class="rows">
-                <li><span class="k">database</span><span class="v state" id="c-db" data-state="unknown">—</span></li>
-                <li><span class="k">gpu_worker</span><span class="v state" id="c-gpu" data-state="unknown">—</span></li>
-                <li><span class="k">crawler</span><span class="v state" id="c-crawler" data-state="unknown">—</span></li>
-                <li><span class="k">embedder</span><span class="v state" id="c-embedder" data-state="unknown">—</span></li>
-              </ul>
-            </div>
-          </section>
-
-          <section class="panel" aria-labelledby="budget-title">
-            <div class="panel-head"><h3 class="label" id="budget-title">MCP budget</h3><span class="tag">[RL]</span></div>
-            <div class="panel-body">
-              <p class="big"><span id="rl-available">—</span> <small>/ <span id="rl-capacity">—</span> tokens free</small></p>
-              <div class="gauge" id="rl-gauge" data-state="ok" role="img" aria-label="Budget available: unknown">
-                <div class="gauge-fill" id="rl-fill"></div>
-              </div>
-              <ul class="rows">
-                <li><span class="k">load</span><span class="v state" id="rl-load" data-state="unknown">—</span></li>
-                <li><span class="k">refill</span><span class="v" id="rl-refill">—</span></li>
-                <li><span class="k">allowed / rejected</span><span class="v" id="rl-totals">—</span></li>
-              </ul>
-            </div>
-          </section>
-
-          <section class="panel" aria-labelledby="catalog-title">
-            <div class="panel-head"><h3 class="label" id="catalog-title">Catalog</h3><span class="tag">[DB]</span></div>
-            <div class="panel-body">
-              <dl class="kpis">
-                <div class="wide"><dt>Titles</dt><dd id="k-titles">—</dd></div>
-                <div><dt>Text embedded</dt><dd id="k-text">—</dd></div>
-                <div><dt>Audio embedded</dt><dd id="k-audio">—</dd></div>
-                <div><dt>Visual titles</dt><dd id="k-visual">—</dd></div>
-                <div><dt>Visual frames</dt><dd id="k-frames">—</dd></div>
-                <div><dt>Reviews</dt><dd id="k-reviews">—</dd></div>
-                <div><dt>Tags</dt><dd id="k-tags">—</dd></div>
-              </dl>
-            </div>
-          </section>
-        </div>
       </div>
     </section>
   </main>
 
   <footer class="footer">
     <div class="wrap">
-      <p>STEAMCP · read-only Steam catalog MCP · part of cubus.sh</p>
-      <nav aria-label="Machine endpoints">
+      <p>STEAMCP · cubus.sh</p>
+      <nav aria-label="Health endpoint">
         <a href="/api/v1/health">/api/v1/health</a>
-        <a href="/healthz">/healthz</a>
       </nav>
     </div>
   </footer>
