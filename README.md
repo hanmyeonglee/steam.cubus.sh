@@ -39,7 +39,7 @@ Add `steamcp` to your MCP client configuration (e.g., `mcp.json`):
 }
 ```
 
-Verify connectivity directly with `curl` (Streamable HTTP, stateless JSON-RPC 2.0 `POST`, protocol `2025-03-26`):
+Verify connectivity directly with `curl` (Streamable HTTP, stateless JSON-RPC 2.0 `POST`):
 
 ```sh
 curl -sS https://steam.cubus.sh/mcp \
@@ -64,6 +64,31 @@ Example response (truncated):
 ```
 
 Transport notes: `POST /mcp` negotiates MCP `2026-07-28`, `2025-11-25`, `2025-06-18`, and `2025-03-26` (supporting both `initialize` and stateless `server/discover`, `MCP-Protocol-Version` headers, `structuredContent`/`outputSchema`, read-only tool annotations, and `1 MiB` max body). `GET /mcp` SSE streams are disabled (`405`), and `DELETE /mcp` returns `204`. The server also ships the bundled **`steamcp-discovery`** Agent Skill via **SEP-2640 (`io.modelcontextprotocol/skills`)** (`skills/list`, `skills/get`, `resources/list`, `resources/read` over `skill://steamcp-discovery/SKILL.md`). Machine-readable discovery documents are served at [`/llms.txt`](https://steam.cubus.sh/llms.txt), [`/llms-full.txt`](https://steam.cubus.sh/llms-full.txt), and [`/.well-known/mcp/server-card.json`](https://steam.cubus.sh/.well-known/mcp/server-card.json) (SEP-2127).
+
+### Optional: Personal Steam Library & Wishlist (Local Companion)
+
+STEAMCP intentionally does not accept personal `STEAM_API_KEY` credentials on the public server. If you also want your agent to read your owned games, playtime, achievements, and wishlist, pair STEAMCP with an independent third-party local `stdio` MCP server such as [`Grinv/steam-games-mcp`](https://github.com/Grinv/steam-games-mcp) (MIT license, Node.js `>= 22.18`):
+
+```json
+{
+  "mcpServers": {
+    "steamcp": {
+      "type": "http",
+      "url": "https://steam.cubus.sh/mcp"
+    },
+    "steam-games": {
+      "command": "npx",
+      "args": ["-y", "steam-games-mcp"],
+      "env": {
+        "STEAM_API_KEY": "YOUR_STEAM_WEB_API_KEY",
+        "STEAM_ID": "YOUR_STEAMID64"
+      }
+    }
+  }
+}
+```
+
+> `steam-games-mcp` is an independent third-party open-source project not maintained by STEAMCP. Running it locally via `stdio` keeps your Steam Web API key on your own machine (communicating directly with `api.steampowered.com`).
 
 ## MCP Tools & Rate Budget
 

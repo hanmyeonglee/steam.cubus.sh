@@ -139,6 +139,23 @@
   -d <span class="tok-str">'{"jsonrpc":"2.0","id":1,"method":"tools/list"}'</span></pre>
           </figure>
         </div>
+
+        <figure class="panel snippet-full">
+          <figcaption class="panel-head">
+            <span class="label">optional · personal library &amp; wishlist (3rd-party local stdio)</span>
+            <button class="btn btn-sm" type="button" data-copy="#snippet-local">Copy</button>
+          </figcaption>
+<pre class="code" id="snippet-local">{
+  <span class="tok-key">"mcpServers"</span>: {
+    <span class="tok-key">"steam-games"</span>: {
+      <span class="tok-key">"command"</span>: <span class="tok-str">"npx"</span>,
+      <span class="tok-key">"args"</span>: [<span class="tok-str">"-y"</span>, <span class="tok-str">"steam-games-mcp"</span>],
+      <span class="tok-key">"env"</span>: { <span class="tok-key">"STEAM_API_KEY"</span>: <span class="tok-str">"YOUR_KEY"</span>, <span class="tok-key">"STEAM_ID"</span>: <span class="tok-str">"YOUR_STEAMID64"</span> }
+    }
+  }
+}</pre>
+        </figure>
+        <p class="note">// Personal library, playtime &amp; wishlist stay local via third-party MIT <a href="https://github.com/Grinv/steam-games-mcp" target="_blank" rel="noopener noreferrer">Grinv/steam-games-mcp</a> (Node &ge; 22.18). Your Steam API key never leaves your machine.</p>
       </div>
     </section>
 
