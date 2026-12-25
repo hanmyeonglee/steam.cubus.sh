@@ -22,10 +22,10 @@
     --fg: #ededed;
     --fg-muted: #a6a6b0;
     --fg-dim: #84848f;
-    --signal: #f2e205;
+    --signal: #22e5ff;
     --signal-ink: #0e0e11;
-    --signal-text: #f2e205;
-    --info: #47d3ea;
+    --signal-text: #22e5ff;
+    --info: #c77dff;
     --ok: #5be49b;
     --warn: #ffb547;
     --err: #cf6679;
@@ -48,10 +48,10 @@
       --fg: #151515;
       --fg-muted: #45454d;
       --fg-dim: #5f5f67;
-      --signal: #f2e205;
-      --signal-ink: #151515;
-      --signal-text: #665a00;
-      --info: #0b6a80;
+      --signal: #00d4f0;
+      --signal-ink: #0e0e11;
+      --signal-text: #006d80;
+      --info: #7b2cbf;
       --ok: #17773b;
       --warn: #925400;
       --err: #b3261e;
