@@ -47,13 +47,14 @@ const (
 	highPriorityPollInterval = 50 * time.Millisecond
 )
 
-// Priority maps to gpu-worker's PriorityLevel ("high" | "normal" | "low").
+// Priority maps to gpu-worker's PriorityLevel ("critical" | "high" | "normal" | "low").
 type Priority string
 
 const (
-	PriorityHigh   Priority = "high"
-	PriorityNormal Priority = "normal"
-	PriorityLow    Priority = "low"
+	PriorityCritical Priority = "critical"
+	PriorityHigh     Priority = "high"
+	PriorityNormal   Priority = "normal"
+	PriorityLow      Priority = "low"
 )
 
 // ErrGPUWorkerUnavailable signals that GPU_WORKER_URL is unset or unreachable.
@@ -620,7 +621,7 @@ func validateVectors(resp embedResponse, expectedCount, expectedDim int) error {
 
 func normalizePriority(p Priority) Priority {
 	switch p {
-	case PriorityHigh, PriorityNormal, PriorityLow:
+	case PriorityCritical, PriorityHigh, PriorityNormal, PriorityLow:
 		return p
 	default:
 		return PriorityNormal

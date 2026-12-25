@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -226,13 +227,22 @@ func suffixFromURL(rawURL, def string) string {
 }
 
 const (
-	maxBackgroundTextBatch   = 16
-	maxBackgroundVisualBatch = 12 // frames per gpu-worker call
-	maxBackgroundAudioBatch  = 2  // tracks per gpu-worker call
-	maxTransientMapEntries   = 1024
+	maxBackgroundTextBatch    = 16
+	maxBackgroundVisualBatch  = 12 // frames per gpu-worker call
+	maxBackgroundAudioBatch   = 2  // tracks per gpu-worker call
+	maxTransientMapEntries    = 1024
+	maxBatchConsecutiveErrors = 5
+	batchErrorRetryDelay      = 5 * time.Second
+	maxDailyBatchDuration     = 2 * time.Hour
 )
 
-// Worker runs background 3-channel batch embedding via cubus.sh's centralized gpu-worker.
+// NextDailyBatchUTC returns the next 00:00:00 UTC strictly after now.
+func NextDailyBatchUTC(now time.Time) time.Time {
+	u := now.UTC()
+	return time.Date(u.Year(), u.Month(), u.Day()+1, 0, 0, 0, 0, time.UTC)
+}
+
+// Worker runs daily 00:00 UTC 3-channel batch embedding via cubus.sh's centralized gpu-worker.
 type Worker struct {
 	store       Store
 	gpu         gpuclient.Embedder
@@ -242,18 +252,28 @@ type Worker struct {
 	keyframesFn func(ctx context.Context, data []byte, suffix string, maxFrames int, timeout time.Duration) ([][]byte, error)
 	audioFn     func(ctx context.Context, data []byte, suffix string, sampleRate, maxDur int, timeout time.Duration) ([]byte, error)
 
-	mu                sync.RWMutex
-	running           bool
-	activeChannel     *string
-	stickyChannel     string
-	gpuStatus         string
-	lastError         string
-	lastCycleAt       *time.Time
-	transientVisual   map[int64]int
-	transientAudio    map[int64]int
+	batchActive atomic.Bool
+
+	mu              sync.RWMutex
+	running         bool
+	activeChannel   *string
+	stickyChannel   string
+	gpuStatus       string
+	lastError       string
+	lastCycleAt     *time.Time
+	transientVisual map[int64]int
+	transientAudio  map[int64]int
 
 	cancel context.CancelFunc
 	done   chan struct{}
+}
+
+// IsBatchActive reports whether the daily 00:00 UTC batch embedding window is currently running.
+func (w *Worker) IsBatchActive() bool {
+	if w == nil {
+		return false
+	}
+	return w.batchActive.Load()
 }
 
 func NewWorker(store Store, gpu gpuclient.Embedder, mediaClient MediaClient, cfg config.Config) *Worker {
@@ -389,11 +409,77 @@ func (w *Worker) runLoop(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		var delay time.Duration
+		now := w.nowFn()
+		nextRun := NextDailyBatchUTC(now)
+		wait := nextRun.Sub(now)
+		if wait < time.Second {
+			wait = time.Second
+		}
+		slog.Info("embedder sleeping until next daily UTC batch", "next_run_utc", nextRun.Format(time.RFC3339))
+
+		t := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return
+		case <-t.C:
+		}
+
+		w.RunDailyBatch(ctx)
+	}
+}
+
+// RunDailyBatch pauses live MCP via batchActive and drains all pending text/visual/audio
+// embeddings at top GPU priority, then returns the service to idle until the next 00:00 UTC.
+func (w *Worker) RunDailyBatch(ctx context.Context) int {
+	if ctx.Err() != nil {
+		return 0
+	}
+	rt, err := w.store.GetRuntimeSettings(ctx)
+	if err != nil {
+		slog.Warn("daily batch skipped: runtime settings error", "err", safeText(err.Error(), 200))
+		return 0
+	}
+	if !rt.EmbedderEnabled {
+		slog.Info("daily batch skipped: embedder disabled in runtime settings")
+		return 0
+	}
+	if w.gpu == nil || !w.gpu.Available() {
+		w.mu.Lock()
+		w.gpuStatus = "gpu_worker_unavailable"
+		w.lastError = "gpu_worker_unavailable"
+		w.mu.Unlock()
+		slog.Warn("daily batch skipped: gpu-worker unavailable")
+		return 0
+	}
+
+	started := w.nowFn()
+	w.batchActive.Store(true)
+	defer func() {
+		w.batchActive.Store(false)
+		w.mu.Lock()
+		w.stickyChannel = ""
+		w.mu.Unlock()
+		w.setActiveChannel("")
+	}()
+
+	slog.Info("starting daily 00:00 UTC batch embedding (MCP paused, GPU priority=critical)")
+	totalProcessed := 0
+	consecutiveErrors := 0
+
+	for {
+		if ctx.Err() != nil {
+			break
+		}
+		if w.nowFn().Sub(started) >= maxDailyBatchDuration {
+			slog.Warn("daily batch reached max duration ceiling; resuming MCP", "processed", totalProcessed)
+			break
+		}
+
 		processed, err := w.RunOnce(ctx)
 		if err != nil {
 			if ctx.Err() != nil {
-				return
+				break
 			}
 			msg := safeText(err.Error(), 300)
 			w.mu.Lock()
@@ -405,31 +491,43 @@ func (w *Worker) runLoop(ctx context.Context) {
 			}
 			w.activeChannel = nil
 			w.mu.Unlock()
-			slog.Warn("embedder cycle failed", "err", msg)
-			delay = w.cfg.EmbedderPollInterval
-		} else {
-			now := w.nowFn()
-			w.mu.Lock()
-			w.lastCycleAt = &now
-			if processed > 0 {
-				w.lastError = ""
+
+			consecutiveErrors++
+			slog.Warn("daily batch cycle error", "attempt", consecutiveErrors, "err", msg)
+			if consecutiveErrors >= maxBatchConsecutiveErrors {
+				slog.Warn("daily batch aborting after consecutive errors; resuming MCP", "processed", totalProcessed)
+				break
 			}
-			w.mu.Unlock()
-			if processed > 0 {
-				delay = 500 * time.Millisecond
-			} else {
-				delay = w.cfg.EmbedderPollInterval
+			t := time.NewTimer(batchErrorRetryDelay)
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				return totalProcessed
+			case <-t.C:
 			}
+			continue
 		}
 
-		t := time.NewTimer(delay)
-		select {
-		case <-ctx.Done():
-			t.Stop()
-			return
-		case <-t.C:
+		consecutiveErrors = 0
+		now := w.nowFn()
+		w.mu.Lock()
+		w.lastCycleAt = &now
+		if processed > 0 {
+			w.lastError = ""
 		}
+		w.mu.Unlock()
+
+		if processed == 0 {
+			break
+		}
+		totalProcessed += processed
 	}
+
+	slog.Info("daily 00:00 UTC batch embedding finished; resuming MCP",
+		"processed", totalProcessed,
+		"duration", w.nowFn().Sub(started).Round(time.Millisecond).String(),
+	)
+	return totalProcessed
 }
 
 // RunOnce processes at most one channel batch (Text, Visual, or Audio).
@@ -517,7 +615,7 @@ func (w *Worker) processTextBatch(ctx context.Context) (int, error) {
 			return 0, err
 		}
 		end := min(start+maxBackgroundTextBatch, len(docs))
-		chunkVecs, err := w.gpu.EmbedText(ctx, docs[start:end], gpuclient.PriorityLow)
+		chunkVecs, err := w.gpu.EmbedText(ctx, docs[start:end], gpuclient.PriorityCritical)
 		if err != nil {
 			return 0, err
 		}
@@ -731,7 +829,7 @@ func (w *Worker) processVisualBatch(ctx context.Context) (int, error) {
 				return 0, err
 			}
 			end := min(start+maxBackgroundVisualBatch, len(imgs))
-			chunkVecs, err := w.gpu.EmbedImages(ctx, imgs[start:end], gpuclient.PriorityLow)
+			chunkVecs, err := w.gpu.EmbedImages(ctx, imgs[start:end], gpuclient.PriorityCritical)
 			if err != nil {
 				return 0, err
 			}
@@ -873,7 +971,7 @@ func (w *Worker) processAudioBatch(ctx context.Context) (int, error) {
 				return 0, err
 			}
 			end := min(start+maxBackgroundAudioBatch, len(waveforms))
-			chunkVecs, err := w.gpu.EmbedAudio(ctx, waveforms[start:end], gpuclient.CLAPSampleRate, gpuclient.PriorityLow)
+			chunkVecs, err := w.gpu.EmbedAudio(ctx, waveforms[start:end], gpuclient.CLAPSampleRate, gpuclient.PriorityCritical)
 			if err != nil {
 				return 0, err
 			}

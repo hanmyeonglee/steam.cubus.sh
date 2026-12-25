@@ -84,6 +84,7 @@ type Deps struct {
 	GlobalLimiter       *GlobalCostLimiter
 	UnauthLimiter       *auth.Limiter
 	MaxInFlight         int
+	IsMaintenance       func() bool
 	GetCrawlerStatus    func() models.CrawlerStatus
 	GetEmbedderStatus   func() models.EmbedderStatus
 }
@@ -192,6 +193,14 @@ type callToolResult struct {
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+
+	// Pause public MCP during the daily 00:00 UTC exclusive batch embedding window.
+	if h.deps.IsMaintenance != nil && h.deps.IsMaintenance() {
+		w.Header().Set("Retry-After", "60")
+		w.Header().Set("Cache-Control", "no-store")
+		writeRPCError(w, r.Method, http.StatusServiceUnavailable, -32000, "daily catalog embedding maintenance in progress (00:00 UTC); retry shortly")
+		return
+	}
 
 	// Hard-cap concurrent in-flight MCP requests before auth checks or body reads.
 	if h.inFlight != nil {

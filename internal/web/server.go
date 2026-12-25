@@ -277,6 +277,7 @@ type Deps struct {
 	PasswordHasher    *auth.PasswordHasher
 	PublicBaseURL     string
 	AllowAnonymous    bool
+	IsMaintenance     func() bool
 	GetCrawlerStatus  func() models.CrawlerStatus
 	GetEmbedderStatus func() models.EmbedderStatus
 	ReadLimiter       *BoundedIPRateLimiter
@@ -522,16 +523,25 @@ func NewHandler(deps Deps) http.Handler {
 		if deps.GetEmbedderStatus != nil {
 			es = deps.GetEmbedderStatus()
 		}
+		inMaintenance := deps.IsMaintenance != nil && deps.IsMaintenance()
 		embedPhase := "idle"
-		if es.ActiveChannel != nil && strings.TrimSpace(*es.ActiveChannel) != "" {
+		if inMaintenance {
+			if es.ActiveChannel != nil && strings.TrimSpace(*es.ActiveChannel) != "" {
+				embedPhase = "batch · " + strings.TrimSpace(*es.ActiveChannel)
+			} else {
+				embedPhase = "batch (00:00 UTC)"
+			}
+		} else if es.ActiveChannel != nil && strings.TrimSpace(*es.ActiveChannel) != "" {
 			embedPhase = strings.TrimSpace(*es.ActiveChannel)
 		} else if es.Running {
-			embedPhase = "running"
+			embedPhase = "scheduled (00:00 UTC)"
 		}
 
 		overall := "ok"
 		if !dbOK {
 			overall = "unhealthy"
+		} else if inMaintenance {
+			overall = "maintenance"
 		} else if deps.GPUConfigured && !gpuOK {
 			overall = "degraded"
 		}

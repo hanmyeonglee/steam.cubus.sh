@@ -147,6 +147,7 @@ func main() {
 		PublicBaseURL:       cfg.PublicBaseURL,
 		AllowAnonymous:      cfg.MCPAllowAnonymous,
 		GlobalLimiter:       mcpLimiter,
+		IsMaintenance:       embedderWorker.IsBatchActive,
 		GetCrawlerStatus:    crawlerWorker.Status,
 		GetEmbedderStatus:   embedderWorker.Status,
 	})
@@ -168,6 +169,7 @@ func main() {
 		PasswordHasher:    passwordHasher,
 		PublicBaseURL:     cfg.PublicBaseURL,
 		AllowAnonymous:    cfg.MCPAllowAnonymous,
+		IsMaintenance:     embedderWorker.IsBatchActive,
 		GetCrawlerStatus:  crawlerWorker.Status,
 		GetEmbedderStatus: embedderWorker.Status,
 		TrustProxyHeaders: true,

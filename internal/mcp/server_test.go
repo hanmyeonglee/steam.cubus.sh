@@ -744,3 +744,40 @@ func TestMCPInFlightConcurrencyLimit(t *testing.T) {
 		t.Fatalf("expected 200 after in-flight slots released, got %d: %s", recAfter.Code, recAfter.Body.String())
 	}
 }
+
+func TestMCPMaintenancePauseDuringDailyBatch(t *testing.T) {
+	maintenance := true
+	h, err := NewHandler(Deps{
+		SearchEngine:   &fakeSearchEngine{},
+		AllowAnonymous: true,
+		IsMaintenance:  func() bool { return maintenance },
+	})
+	if err != nil {
+		t.Fatalf("NewHandler: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+	req.Body = errBodyReader{}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 during maintenance, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("Retry-After"); got != "60" {
+		t.Fatalf("expected Retry-After: 60, got %q", got)
+	}
+	var resp rpcResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode error response: %v", err)
+	}
+	if resp.Error == nil || resp.Error.Code != -32000 || !strings.Contains(resp.Error.Message, "00:00 UTC") {
+		t.Fatalf("unexpected maintenance error: %+v", resp)
+	}
+
+	maintenance = false
+	recOK := httptest.NewRecorder()
+	h.ServeHTTP(recOK, httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`)))
+	if recOK.Code != http.StatusOK {
+		t.Fatalf("expected 200 after maintenance ends, got %d: %s", recOK.Code, recOK.Body.String())
+	}
+}

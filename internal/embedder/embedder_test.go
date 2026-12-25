@@ -167,7 +167,7 @@ func TestEmbedderWorkerThreeChannelsAndDegradation(t *testing.T) {
 		t.Fatalf("unexpected gpu status: %+v", st)
 	}
 
-	// 2. Runs Text -> Visual -> Audio with PriorityLow.
+	// 2. Runs Text -> Visual -> Audio with PriorityCritical.
 	gpu := &fakeGPU{available: true}
 	store := &fakeEmbedStore{
 		rt: models.RuntimeSettings{EmbedderEnabled: true},
@@ -197,8 +197,8 @@ func TestEmbedderWorkerThreeChannelsAndDegradation(t *testing.T) {
 		if err != nil || n != 1 {
 			t.Fatalf("step %d failed: n=%d err=%v", step, n, err)
 		}
-		if gpu.lastPrio != gpuclient.PriorityLow {
-			t.Fatalf("expected PriorityLow for background embedder, got %s", gpu.lastPrio)
+		if gpu.lastPrio != gpuclient.PriorityCritical {
+			t.Fatalf("expected PriorityCritical for daily batch embedder, got %s", gpu.lastPrio)
 		}
 	}
 	if len(store.savedText) != 1 || len(store.savedVis) != 1 || len(store.savedAud) != 1 {
@@ -390,4 +390,66 @@ func TestEmbedderBackgroundBatchCapsAndSafeTextAndIdleStatus(t *testing.T) {
 	if !utf8.ValidString(sanitized) || len([]rune(sanitized)) > 300 {
 		t.Fatalf("safeText broke UTF-8 or rune limit: runes=%d valid=%v", len([]rune(sanitized)), utf8.ValidString(sanitized))
 	}
+}
+
+func TestNextDailyBatchUTCAndRunDailyBatch(t *testing.T) {
+	// NextDailyBatchUTC always returns the next 00:00:00 UTC strictly after now.
+	t1 := time.Date(2026, 12, 25, 13, 45, 10, 0, time.UTC)
+	want1 := time.Date(2026, 12, 26, 0, 0, 0, 0, time.UTC)
+	if got := NextDailyBatchUTC(t1); !got.Equal(want1) {
+		t.Fatalf("NextDailyBatchUTC(%v) = %v, want %v", t1, got, want1)
+	}
+	// Exact midnight schedules the next day's midnight (never double-fires).
+	if got := NextDailyBatchUTC(want1); !got.Equal(want1.AddDate(0, 0, 1)) {
+		t.Fatalf("NextDailyBatchUTC(midnight) = %v, want next day midnight", got)
+	}
+
+	// RunDailyBatch toggles IsBatchActive during execution, drains all channels, and clears after.
+	gpu := &fakeGPU{available: true}
+	var sawBatchActive bool
+	store := &fakeEmbedStore{
+		rt: models.RuntimeSettings{EmbedderEnabled: true},
+		textPending: []TextTitleRow{{
+			AppID: 500,
+			Name:  "Daily Batch Game",
+		}},
+		visPending: []VisualTitleRow{{
+			AppID:       500,
+			Screenshots: []string{"https://shared.fastly.steamstatic.com/s.jpg"},
+		}},
+	}
+	w := NewWorker(store, gpu, &fakeMedia{jpegBytes: makeSampleJPEG(t)}, config.Default())
+	w.audioFn = func(context.Context, []byte, string, int, int, time.Duration) ([]byte, error) {
+		return []byte{0, 0, 0, 0, 0, 0, 0x80, 0x3f}, nil
+	}
+	origGPU := w.gpu
+	w.gpu = &batchCheckGPU{Embedder: origGPU, check: func() {
+		if w.IsBatchActive() {
+			sawBatchActive = true
+		}
+	}}
+
+	processed := w.RunDailyBatch(context.Background())
+	if processed != 2 {
+		t.Fatalf("expected 2 processed (text+visual), got %d", processed)
+	}
+	if !sawBatchActive {
+		t.Fatal("expected IsBatchActive() == true during RunDailyBatch")
+	}
+	if w.IsBatchActive() {
+		t.Fatal("expected IsBatchActive() == false after RunDailyBatch completes")
+	}
+	if gpu.lastPrio != gpuclient.PriorityCritical {
+		t.Fatalf("expected PriorityCritical, got %s", gpu.lastPrio)
+	}
+}
+
+type batchCheckGPU struct {
+	gpuclient.Embedder
+	check func()
+}
+
+func (g *batchCheckGPU) EmbedText(ctx context.Context, texts []string, p gpuclient.Priority) ([][]float32, error) {
+	g.check()
+	return g.Embedder.EmbedText(ctx, texts, p)
 }

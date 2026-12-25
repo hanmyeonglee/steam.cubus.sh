@@ -149,7 +149,7 @@ go test -race ./...
 
 - **Shared public budget, no SLA:** `https://steam.cubus.sh/mcp` is a best-effort public instance sharing a single `120 tok/s` (`240` burst) budget and `32` in-flight cap across all users. Do not rely on it for bulk scraping or SLA-critical workloads — self-host instead.
 - **No bundled ML inference:** Dense text/visual/audio search and background embedding require an external `gpu-worker` service (`GPU_WORKER_URL`); without it, search is limited to PostgreSQL FTS and structured filters.
-- **Catalog freshness is eventual, not real-time:** The polite crawler refreshes active titles every `14` days and quiet titles every `90` days by default. Live flash-sale pricing, real-time concurrent player counts, and personal Steam library/account queries are out of scope.
+- **Catalog freshness & daily batch window:** The polite crawler refreshes active titles every `14` days and quiet titles every `90` days by default; new embeddings run once daily at **`00:00 UTC`** with exclusive top GPU priority while `/mcp` briefly returns HTTP `503` (`Retry-After: 60`) maintenance until the batch finishes. Live flash-sale pricing, real-time concurrent player counts, and personal Steam library/account queries are out of scope.
 - **In-container `ffmpeg` decoding:** Background visual/audio embedding invokes `ffmpeg` inside the container (constrained by allowlists, timeouts, and a read-only root filesystem). `ffmpeg` is unused when running FTS-only or querying a pre-indexed database.
 
 ## Status, Contributing, Security & License

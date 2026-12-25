@@ -63,8 +63,9 @@
   }
 
   function render(h) {
-    const words = { ok: "OPERATIONAL", degraded: "DEGRADED", unhealthy: "UNHEALTHY" };
-    const overall = words[h.status] ? h.status : "unknown";
+    const words = { ok: "OPERATIONAL", maintenance: "MAINTENANCE", degraded: "DEGRADED", unhealthy: "UNHEALTHY" };
+    const visual = { ok: "ok", maintenance: "degraded", degraded: "degraded", unhealthy: "unhealthy" };
+    const overall = visual[h.status] || "unknown";
     renderOverall(overall, words[h.status] || "UNKNOWN");
 
     const checked = h.checked_at ? new Date(h.checked_at) : null;
