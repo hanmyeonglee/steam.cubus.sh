@@ -17,6 +17,8 @@ Follow this 4-phase workflow instead of running a single keyword search. Use STE
 3. **Trigger web search (when available in your client):**
    - The user mentions a **non-Steam reference** (console/mobile game, anime, novel, or recent viral meme/slang) → search the web first to identify its core mechanics, art direction, and well-known Steam equivalents before querying STEAMCP.
    - The user asks about **brand-new releases, live discount prices, or recent patch/controversy status** → STEAMCP crawls periodically (14–90 days) and embeds daily at `00:00 UTC`, so verify live pricing and recent events on the web.
+4. **Leverage personal Steam context (when available in your client):**
+   - If another connected MCP server or tool can read the user's own Steam library, playtime, achievements, or wishlist, consult it to pick high-playtime reference seeds, tailor to their taste, and exclude already-owned titles — while using STEAMCP tools for catalog discovery and verification.
 
 ## Phase 2: Multi-Angle Candidate Recall
 
