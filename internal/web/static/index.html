@@ -41,8 +41,7 @@
       </a>
       <nav class="nav hide-sm" aria-label="Sections">
         <a href="#connect"><span>[01]</span> Connect</a>
-        <a href="#tools"><span>[02]</span> Tools</a>
-        <a href="#status"><span>[03]</span> Status</a>
+        <a href="#status"><span>[02]</span> Status</a>
       </nav>
       <div class="topbar-actions">
         <a class="chip" href="#status" id="status-chip" data-state="unknown">
@@ -59,10 +58,10 @@
         <div>
           <p class="prompt"><b>steamcp</b>@cubus <span aria-hidden="true">~</span> /mcp<span class="caret" aria-hidden="true">▌</span></p>
           <h1 id="hero-title">The Steam catalog, <em>wired into your agent.</em></h1>
-          <p class="lede">STEAMCP is a read-only Model Context Protocol server. Search Steam titles by meaning, screenshots and trailer audio, pull reviews and patch notes, and find lookalikes — from any MCP client, without scraping a store page.</p>
+          <p class="lede">Read-only Steam catalog MCP server.</p>
           <div class="hero-actions">
-            <a class="btn btn-primary" href="#connect">Connect a client</a>
-            <a class="btn" href="#status">Live status</a>
+            <a class="btn btn-primary" href="#connect">Connect</a>
+            <a class="btn" href="#status">Status</a>
           </div>
         </div>
 
@@ -77,10 +76,7 @@
               <button class="btn btn-primary btn-sm" type="button" data-copy="#endpoint-value">Copy</button>
             </div>
             <dl class="kv">
-              <dt>Transport</dt><dd>Streamable HTTP · POST</dd>
-              <dt>Protocol</dt><dd>2026-07-28 · 2025-11-25</dd>
-              <dt>Access</dt><dd id="auth-mode">Read-only · resolving auth…</dd>
-              <dt>Tools</dt><dd>5 read-only · SEP-2640 skill</dd>
+              <dt>Access</dt><dd id="auth-mode">Read-only · resolving…</dd>
             </dl>
           </div>
         </div>
@@ -91,32 +87,13 @@
       <div class="wrap">
         <div class="section-head">
           <span class="tag">[01] Connect</span>
-          <h2 id="connect-title">Three steps to a Steam-aware agent</h2>
-          <p>Any client that speaks Streamable HTTP MCP works. No SDK, no local process.</p>
+          <h2 id="connect-title">Client config</h2>
         </div>
-
-        <ol class="steps">
-          <li>
-            <span class="label">Step 01</span>
-            <h3>Add the endpoint</h3>
-            <p>Register <code class="js-endpoint">https://steam.cubus.sh/mcp</code> as a remote HTTP server in your MCP client.</p>
-          </li>
-          <li>
-            <span class="label">Step 02</span>
-            <h3 id="step-auth-title">Authorize if asked</h3>
-            <p id="step-auth-body">When OAuth is enabled your client opens a sign-in page; approve the <code>steam:read</code> scope once.</p>
-          </li>
-          <li>
-            <span class="label">Step 03</span>
-            <h3>Just ask</h3>
-            <p>“Find cozy farming sims with pixel art and great Korean reviews.” The agent picks the right tool.</p>
-          </li>
-        </ol>
 
         <div class="snippets">
           <figure class="panel">
             <figcaption class="panel-head">
-              <span class="label">mcp.json · client config</span>
+              <span class="label">mcp.json · steamcp</span>
               <button class="btn btn-sm" type="button" data-copy="#snippet-config">Copy</button>
             </figcaption>
 <pre class="code" id="snippet-config">{
@@ -128,23 +105,12 @@
   }
 }</pre>
           </figure>
+
           <figure class="panel">
             <figcaption class="panel-head">
-              <span class="label">shell · list tools</span>
-              <button class="btn btn-sm" type="button" data-copy="#snippet-curl">Copy</button>
+              <span class="label">optional · personal library (3rd-party)</span>
+              <button class="btn btn-sm" type="button" data-copy="#snippet-local">Copy</button>
             </figcaption>
-<pre class="code" id="snippet-curl">curl -s <span class="js-endpoint">https://steam.cubus.sh/mcp</span> \
-  -H <span class="tok-str">'Content-Type: application/json'</span> \
-  -H <span class="tok-str">'Accept: application/json, text/event-stream'</span> \
-  -d <span class="tok-str">'{"jsonrpc":"2.0","id":1,"method":"tools/list"}'</span></pre>
-          </figure>
-        </div>
-
-        <figure class="panel snippet-full">
-          <figcaption class="panel-head">
-            <span class="label">optional · personal library &amp; wishlist (3rd-party local stdio)</span>
-            <button class="btn btn-sm" type="button" data-copy="#snippet-local">Copy</button>
-          </figcaption>
 <pre class="code" id="snippet-local">{
   <span class="tok-key">"mcpServers"</span>: {
     <span class="tok-key">"steam-games"</span>: {
@@ -154,56 +120,17 @@
     }
   }
 }</pre>
-        </figure>
-        <p class="note">// Personal library, playtime &amp; wishlist stay local via third-party MIT <a href="https://github.com/Grinv/steam-games-mcp" target="_blank" rel="noopener noreferrer">Grinv/steam-games-mcp</a> (Node &ge; 22.18). Your Steam API key never leaves your machine.</p>
-      </div>
-    </section>
-
-    <section class="section" id="tools" aria-labelledby="tools-title">
-      <div class="wrap">
-        <div class="section-head">
-          <span class="tag">[02] Tools</span>
-          <h2 id="tools-title">Five tools, all read-only</h2>
-          <p>Every call draws from one shared budget. The bracket is each tool’s cost in tokens.</p>
+          </figure>
         </div>
-
-        <ul class="index">
-          <li>
-            <span class="tag">[<span data-cost="search_titles">05</span>]</span>
-            <code>search_titles</code>
-            <p>Hybrid search across text, visual and audio embeddings plus full-text and structured filters (tags, price, release window, reviews).</p>
-          </li>
-          <li>
-            <span class="tag">[<span data-cost="find_similar_titles">02</span>]</span>
-            <code>find_similar_titles</code>
-            <p>Lookalikes for a seed AppID or title name, fused from every search channel and Valve’s own related-app graph.</p>
-          </li>
-          <li>
-            <span class="tag">[<span data-cost="get_title_details">01</span>]</span>
-            <code>get_title_details</code>
-            <p>Full signals for one title: metadata, tags, English, Korean and negative reviews, achievements and patch notes.</p>
-          </li>
-          <li>
-            <span class="tag">[<span data-cost="inspect_title_visuals">01</span>]</span>
-            <code>inspect_title_visuals</code>
-            <p>Verified Steam CDN screenshot, GIF and header URLs plus the store link, so vision-capable clients can judge art style.</p>
-          </li>
-          <li>
-            <span class="tag">[<span data-cost="get_catalog_stats">01</span>]</span>
-            <code>get_catalog_stats</code>
-            <p>Catalog coverage and harvester state: how many titles are crawled, embedded and reviewed right now.</p>
-          </li>
-        </ul>
-        <p class="note">// Budget exhausted? <code>/mcp</code> answers 429 with Retry-After. Back off and retry.</p>
+        <p class="note">// Optional local library &amp; wishlist via <a href="https://github.com/Grinv/steam-games-mcp" target="_blank" rel="noopener noreferrer">Grinv/steam-games-mcp</a> (MIT, Node &ge; 22.18). Your Steam API key stays local.</p>
       </div>
     </section>
 
     <section class="section" id="status" aria-labelledby="status-title">
       <div class="wrap">
         <div class="section-head">
-          <span class="tag">[03] Status</span>
+          <span class="tag">[02] Status</span>
           <h2 id="status-title">Live system status</h2>
-          <p>Pulled from <a href="/api/v1/health"><code>/api/v1/health</code></a> and refreshed while this tab is visible.</p>
         </div>
 
         <div class="panel panel-bracket">
