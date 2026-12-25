@@ -32,6 +32,7 @@ const (
 	BatchTimeout                 = 55 * time.Second
 	SearchToolTimeout            = 25 * time.Second
 	LookupToolTimeout            = 10 * time.Second
+	DefaultMaxInFlight           = 32
 	maxReflectedNameRunes        = 64
 )
 
@@ -82,6 +83,7 @@ type Deps struct {
 	AllowAnonymous      bool
 	GlobalLimiter       *GlobalCostLimiter
 	UnauthLimiter       *auth.Limiter
+	MaxInFlight         int
 	GetCrawlerStatus    func() models.CrawlerStatus
 	GetEmbedderStatus   func() models.EmbedderStatus
 }
@@ -92,6 +94,7 @@ type Handler struct {
 	token         []byte
 	limiter       *GlobalCostLimiter
 	unauthLimiter *auth.Limiter
+	inFlight      chan struct{}
 }
 
 func NewHandler(deps Deps) (*Handler, error) {
@@ -107,11 +110,16 @@ func NewHandler(deps Deps) (*Handler, error) {
 	if !deps.AllowAnonymous && unauthLimiter == nil {
 		unauthLimiter = auth.NewLimiter(20, 20)
 	}
+	maxInFlight := deps.MaxInFlight
+	if maxInFlight <= 0 {
+		maxInFlight = DefaultMaxInFlight
+	}
 	return &Handler{
 		deps:          deps,
 		token:         []byte(validated),
 		limiter:       limiter,
 		unauthLimiter: unauthLimiter,
+		inFlight:      make(chan struct{}, maxInFlight),
 	}, nil
 }
 
@@ -184,6 +192,19 @@ type callToolResult struct {
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+
+	// Hard-cap concurrent in-flight MCP requests before auth checks or body reads.
+	if h.inFlight != nil {
+		select {
+		case h.inFlight <- struct{}{}:
+			defer func() { <-h.inFlight }()
+		default:
+			w.Header().Set("Retry-After", "1")
+			w.Header().Set("Cache-Control", "no-store")
+			writeRPCError(w, r.Method, http.StatusServiceUnavailable, -32000, "server busy: too many concurrent MCP requests; retry later")
+			return
+		}
+	}
 
 	if !h.deps.AllowAnonymous {
 		// Fail closed if neither OAuth 2.1 nor static MCP_BEARER_TOKEN is configured.

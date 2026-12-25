@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -646,5 +647,100 @@ func TestMCPHardeningDeadlinesAdmissionAndValidation(t *testing.T) {
 	longKR := strings.Repeat("가", MaxQueryChars+25)
 	if got := trimQuery(longKR); len([]rune(got)) != MaxQueryChars {
 		t.Fatalf("expected %d runes from trimQuery, got %d", MaxQueryChars, len([]rune(got)))
+	}
+}
+
+type blockingSearchEngine struct {
+	fakeSearchEngine
+	started chan struct{}
+	release chan struct{}
+}
+
+func (b *blockingSearchEngine) SearchTitles(ctx context.Context, p search.SearchParams) (models.SearchResult, error) {
+	b.started <- struct{}{}
+	select {
+	case <-b.release:
+	case <-ctx.Done():
+		return models.SearchResult{}, ctx.Err()
+	}
+	return b.fakeSearchEngine.SearchTitles(ctx, p)
+}
+
+func TestMCPInFlightConcurrencyLimit(t *testing.T) {
+	eng := &blockingSearchEngine{
+		started: make(chan struct{}, 2),
+		release: make(chan struct{}),
+	}
+	h, err := NewHandler(Deps{
+		SearchEngine:   eng,
+		AllowAnonymous: true,
+		MaxInFlight:    2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	searchBody := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_titles","arguments":{"text_query":"hollow"}}}`
+	var wg sync.WaitGroup
+	codes := make([]int, 2)
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(searchBody)))
+			codes[idx] = rec.Code
+		}(i)
+	}
+
+	for i := 0; i < 2; i++ {
+		select {
+		case <-eng.started:
+		case <-time.After(2 * time.Second):
+			close(eng.release)
+			t.Fatal("timed out waiting for in-flight requests to enter search engine")
+		}
+	}
+
+	// 3rd concurrent request must fail fast with 503 before reading body.
+	reqBusy := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+	reqBusy.Body = errBodyReader{}
+	recBusy := httptest.NewRecorder()
+	h.ServeHTTP(recBusy, reqBusy)
+	if recBusy.Code != http.StatusServiceUnavailable {
+		close(eng.release)
+		t.Fatalf("expected 503 when in-flight limit reached, got %d: %s", recBusy.Code, recBusy.Body.String())
+	}
+	if got := recBusy.Header().Get("Retry-After"); got != "1" {
+		close(eng.release)
+		t.Fatalf("expected Retry-After: 1, got %q", got)
+	}
+	if got := recBusy.Header().Get("Cache-Control"); got != "no-store" {
+		close(eng.release)
+		t.Fatalf("expected Cache-Control: no-store, got %q", got)
+	}
+	var busyResp rpcResponse
+	if err := json.Unmarshal(recBusy.Body.Bytes(), &busyResp); err != nil {
+		close(eng.release)
+		t.Fatalf("expected JSON-RPC error envelope, decode failed: %v body=%s", err, recBusy.Body.String())
+	}
+	if busyResp.JSONRPC != "2.0" || string(busyResp.ID) != "null" || busyResp.Error == nil || busyResp.Error.Code != -32000 || !strings.Contains(busyResp.Error.Message, "server busy") {
+		close(eng.release)
+		t.Fatalf("unexpected JSON-RPC busy error: %+v raw=%s", busyResp, recBusy.Body.String())
+	}
+
+	// Release the 2 in-flight requests and verify subsequent requests succeed again.
+	close(eng.release)
+	wg.Wait()
+	for i, code := range codes {
+		if code != http.StatusOK {
+			t.Fatalf("in-flight request %d expected 200, got %d", i, code)
+		}
+	}
+
+	recAfter := httptest.NewRecorder()
+	h.ServeHTTP(recAfter, httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"ping"}`)))
+	if recAfter.Code != http.StatusOK {
+		t.Fatalf("expected 200 after in-flight slots released, got %d: %s", recAfter.Code, recAfter.Body.String())
 	}
 }

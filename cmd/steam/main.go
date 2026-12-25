@@ -16,6 +16,8 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/net/netutil"
+
 	"steam.cubus.sh/internal/admin"
 	"steam.cubus.sh/internal/auth"
 	"steam.cubus.sh/internal/config"
@@ -27,6 +29,11 @@ import (
 	"steam.cubus.sh/internal/media"
 	"steam.cubus.sh/internal/search"
 	"steam.cubus.sh/internal/web"
+)
+
+const (
+	defaultMaxPublicConns = 256
+	defaultMaxAdminConns  = 16
 )
 
 func runHealthcheck() int {
@@ -216,6 +223,7 @@ func main() {
 		slog.Error("failed to bind public listener", "bind", publicAddr, "err", err)
 		os.Exit(1)
 	}
+	publicLn = netutil.LimitListener(publicLn, defaultMaxPublicConns)
 	var adminLn net.Listener
 	if adminSrv != nil {
 		adminLn, err = net.Listen("tcp", adminBindAddr)
@@ -224,6 +232,7 @@ func main() {
 			slog.Error("failed to bind admin listener", "bind", adminBindAddr, "err", err)
 			os.Exit(1)
 		}
+		adminLn = netutil.LimitListener(adminLn, defaultMaxAdminConns)
 	}
 
 	// Start background workers on a child context so fatal server exits cancel them immediately.
@@ -262,6 +271,7 @@ func main() {
 	}
 	slog.Info("public API + Web UI + MCP starting",
 		"bind", publicAddr,
+		"max_conns", defaultMaxPublicConns,
 		"public_base_url", cfg.PublicBaseURL,
 		"mcp_auth", mcpAuthState,
 		"gpu_worker_configured", gpuClient.Available(),
@@ -277,6 +287,7 @@ func main() {
 	if adminSrv != nil {
 		slog.Info("internal Admin API starting",
 			"bind", adminBindAddr,
+			"max_conns", defaultMaxAdminConns,
 			"allow_cidr", adminCfg.AllowCIDR.String(),
 			"token_required", adminCfg.Token != "",
 		)
