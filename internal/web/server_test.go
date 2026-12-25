@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/xml"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -592,5 +593,322 @@ func TestEndToEndAuthOAuth21MCPAndRevocation(t *testing.T) {
 	hLimited.ServeHTTP(recLim2, reqLim2)
 	if recLim2.Code != http.StatusTooManyRequests || recLim2.Header().Get("Access-Control-Allow-Origin") != "*" || recLim2.Header().Get("Retry-After") == "" {
 		t.Fatalf("expected global 429 with CORS+Retry-After on /mcp across IPs, got %d ACAO=%q Retry-After=%q", recLim2.Code, recLim2.Header().Get("Access-Control-Allow-Origin"), recLim2.Header().Get("Retry-After"))
+	}
+}
+
+func TestWebAndMCPConventions(t *testing.T) {
+	const customBase = "https://custom.example.org"
+	hCustom := NewHandler(Deps{
+		DB:             fakePinger{ok: true},
+		SearchEngine:   fakeEngine{},
+		PublicBaseURL:  customBase + "/",
+		AllowAnonymous: true,
+	})
+
+	// 1. robots.txt
+	recRobots := httptest.NewRecorder()
+	hCustom.ServeHTTP(recRobots, httptest.NewRequest(http.MethodGet, "/robots.txt", nil))
+	if recRobots.Code != http.StatusOK {
+		t.Fatalf("GET /robots.txt expected 200, got %d", recRobots.Code)
+	}
+	if ct := recRobots.Header().Get("Content-Type"); ct != "text/plain; charset=utf-8" {
+		t.Fatalf("GET /robots.txt unexpected Content-Type %q", ct)
+	}
+	if recRobots.Header().Get("Content-Security-Policy") != PublicCSP {
+		t.Fatalf("GET /robots.txt missing strict CSP")
+	}
+	if recRobots.Header().Get("Cache-Control") == "" {
+		t.Fatalf("GET /robots.txt missing Cache-Control")
+	}
+	robotsBody := recRobots.Body.String()
+	for _, want := range []string{
+		"User-agent: *",
+		"Allow: /",
+		"Allow: /llms.txt",
+		"Allow: /llms-full.txt",
+		"Allow: /sitemap.xml",
+		"Allow: /.well-known/security.txt",
+		"Allow: /humans.txt",
+		"Disallow: /api/",
+		"Disallow: /mcp",
+		"Disallow: /login",
+		"Disallow: /signup",
+		"Disallow: /logout",
+		"Disallow: /oauth/",
+		"Disallow: /healthz",
+		"Sitemap: " + customBase + "/sitemap.xml",
+	} {
+		if !strings.Contains(robotsBody, want) {
+			t.Fatalf("/robots.txt missing %q:\n%s", want, robotsBody)
+		}
+	}
+
+	// 2. sitemap.xml
+	recSitemap := httptest.NewRecorder()
+	hCustom.ServeHTTP(recSitemap, httptest.NewRequest(http.MethodGet, "/sitemap.xml", nil))
+	if recSitemap.Code != http.StatusOK {
+		t.Fatalf("GET /sitemap.xml expected 200, got %d", recSitemap.Code)
+	}
+	if ct := recSitemap.Header().Get("Content-Type"); ct != "application/xml; charset=utf-8" {
+		t.Fatalf("GET /sitemap.xml unexpected Content-Type %q", ct)
+	}
+	if recSitemap.Header().Get("Content-Security-Policy") != PublicCSP {
+		t.Fatalf("GET /sitemap.xml missing strict CSP")
+	}
+	var parsedSitemap sitemapURLSet
+	if err := xml.Unmarshal(recSitemap.Body.Bytes(), &parsedSitemap); err != nil {
+		t.Fatalf("invalid sitemap.xml: %v\n%s", err, recSitemap.Body.String())
+	}
+	wantLocs := []string{customBase + "/", customBase + "/llms.txt", customBase + "/llms-full.txt"}
+	if len(parsedSitemap.URLs) != len(wantLocs) {
+		t.Fatalf("sitemap.xml expected %d URLs, got %d: %+v", len(wantLocs), len(parsedSitemap.URLs), parsedSitemap.URLs)
+	}
+	for i, wantLoc := range wantLocs {
+		if parsedSitemap.URLs[i].Loc != wantLoc {
+			t.Fatalf("sitemap.xml url[%d] expected %q, got %q", i, wantLoc, parsedSitemap.URLs[i].Loc)
+		}
+	}
+
+	// 3. llms.txt
+	recLLMs := httptest.NewRecorder()
+	hCustom.ServeHTTP(recLLMs, httptest.NewRequest(http.MethodGet, "/llms.txt", nil))
+	if recLLMs.Code != http.StatusOK || recLLMs.Header().Get("Content-Type") != "text/plain; charset=utf-8" {
+		t.Fatalf("GET /llms.txt unexpected status=%d ct=%q", recLLMs.Code, recLLMs.Header().Get("Content-Type"))
+	}
+	if recLLMs.Header().Get("Content-Security-Policy") != PublicCSP {
+		t.Fatalf("GET /llms.txt missing strict CSP")
+	}
+	llmsBody := recLLMs.Body.String()
+	for _, want := range []string{
+		"# STEAMCP",
+		customBase + "/mcp",
+		"Public anonymous",
+		"search_titles",
+		"find_similar_titles",
+		"get_title_details",
+		"inspect_title_visuals",
+		"get_catalog_stats",
+		customBase + "/api/v1/health",
+		customBase + "/llms-full.txt",
+	} {
+		if !strings.Contains(llmsBody, want) {
+			t.Fatalf("/llms.txt missing %q:\n%s", want, llmsBody)
+		}
+	}
+
+	// 4. llms-full.txt
+	recFull := httptest.NewRecorder()
+	hCustom.ServeHTTP(recFull, httptest.NewRequest(http.MethodGet, "/llms-full.txt", nil))
+	if recFull.Code != http.StatusOK || recFull.Header().Get("Content-Type") != "text/plain; charset=utf-8" {
+		t.Fatalf("GET /llms-full.txt unexpected status=%d ct=%q", recFull.Code, recFull.Header().Get("Content-Type"))
+	}
+	if recFull.Header().Get("Content-Security-Policy") != PublicCSP {
+		t.Fatalf("GET /llms-full.txt missing strict CSP")
+	}
+	fullBody := recFull.Body.String()
+	for _, want := range []string{
+		customBase + "/mcp",
+		`"method": "initialize"`,
+		`"method": "tools/list"`,
+		`"method": "tools/call"`,
+		"BGE-M3",
+		"SigLIP 2",
+		"CLAP",
+		"valve_graph",
+		"has_korean_subtitles",
+		"deck_verified",
+		"release_after",
+		"429 Too Many Requests",
+	} {
+		if !strings.Contains(fullBody, want) {
+			t.Fatalf("/llms-full.txt missing %q", want)
+		}
+	}
+
+	// 5. /.well-known/security.txt and /security.txt
+	for _, secPath := range []string{"/.well-known/security.txt", "/security.txt"} {
+		recSec := httptest.NewRecorder()
+		hCustom.ServeHTTP(recSec, httptest.NewRequest(http.MethodGet, secPath, nil))
+		if recSec.Code != http.StatusOK || recSec.Header().Get("Content-Type") != "text/plain; charset=utf-8" {
+			t.Fatalf("GET %s unexpected status=%d ct=%q", secPath, recSec.Code, recSec.Header().Get("Content-Type"))
+		}
+		if recSec.Header().Get("Content-Security-Policy") != PublicCSP {
+			t.Fatalf("GET %s missing strict CSP", secPath)
+		}
+		secBody := recSec.Body.String()
+		for _, want := range []string{
+			"Contact: https://github.com/hanmyeonglee/steam.cubus.sh/security/advisories/new",
+			"Canonical: " + customBase + "/.well-known/security.txt",
+			"Preferred-Languages: ko, en",
+			"Expires: 2027-12-31T00:00:00.000Z",
+		} {
+			if !strings.Contains(secBody, want) {
+				t.Fatalf("%s missing %q:\n%s", secPath, want, secBody)
+			}
+		}
+		if strings.Contains(secBody, "@") {
+			t.Fatalf("%s must not invent an email address:\n%s", secPath, secBody)
+		}
+	}
+
+	// 6. /site.webmanifest
+	recManifest := httptest.NewRecorder()
+	hCustom.ServeHTTP(recManifest, httptest.NewRequest(http.MethodGet, "/site.webmanifest", nil))
+	if recManifest.Code != http.StatusOK || recManifest.Header().Get("Content-Type") != "application/manifest+json; charset=utf-8" {
+		t.Fatalf("GET /site.webmanifest unexpected status=%d ct=%q", recManifest.Code, recManifest.Header().Get("Content-Type"))
+	}
+	if recManifest.Header().Get("Content-Security-Policy") != PublicCSP {
+		t.Fatalf("GET /site.webmanifest missing strict CSP")
+	}
+	var mf webManifest
+	if err := json.Unmarshal(recManifest.Body.Bytes(), &mf); err != nil {
+		t.Fatalf("invalid site.webmanifest JSON: %v", err)
+	}
+	if mf.Name != "STEAMCP" || mf.ShortName != "STEAMCP" || mf.StartURL != "/" ||
+		mf.Display != "standalone" || mf.BackgroundColor != "#0e0e11" || mf.ThemeColor != "#0e0e11" ||
+		len(mf.Icons) != 2 || mf.Icons[0].Src != "/static/icons/icon-128.png" || mf.Icons[1].Src != "/static/icons/icon-512.png" {
+		t.Fatalf("unexpected site.webmanifest payload: %+v", mf)
+	}
+
+	// 7. /humans.txt
+	recHumans := httptest.NewRecorder()
+	hCustom.ServeHTTP(recHumans, httptest.NewRequest(http.MethodGet, "/humans.txt", nil))
+	if recHumans.Code != http.StatusOK || recHumans.Header().Get("Content-Type") != "text/plain; charset=utf-8" {
+		t.Fatalf("GET /humans.txt unexpected status=%d ct=%q", recHumans.Code, recHumans.Header().Get("Content-Type"))
+	}
+	if recHumans.Header().Get("Content-Security-Policy") != PublicCSP {
+		t.Fatalf("GET /humans.txt missing strict CSP")
+	}
+	humansBody := recHumans.Body.String()
+	for _, want := range []string{"STEAMCP", "steam.cubus.sh", "Go", "PostgreSQL + pgvector", "MCP Streamable HTTP"} {
+		if !strings.Contains(humansBody, want) {
+			t.Fatalf("/humans.txt missing %q:\n%s", want, humansBody)
+		}
+	}
+
+	// 8. /.well-known/mcp/server-card.json (public mode + CORS + preflight)
+	recCard := httptest.NewRecorder()
+	hCustom.ServeHTTP(recCard, httptest.NewRequest(http.MethodGet, "/.well-known/mcp/server-card.json", nil))
+	if recCard.Code != http.StatusOK || recCard.Header().Get("Content-Type") != "application/json; charset=utf-8" {
+		t.Fatalf("GET server-card unexpected status=%d ct=%q", recCard.Code, recCard.Header().Get("Content-Type"))
+	}
+	if recCard.Header().Get("Access-Control-Allow-Origin") != "*" {
+		t.Fatalf("server-card missing CORS ACAO header: %+v", recCard.Header())
+	}
+	if recCard.Header().Get("Content-Security-Policy") != PublicCSP {
+		t.Fatalf("server-card missing strict CSP")
+	}
+	var card mcpServerCard
+	if err := json.Unmarshal(recCard.Body.Bytes(), &card); err != nil {
+		t.Fatalf("invalid server-card JSON: %v", err)
+	}
+	if card.ServerInfo.Name != mcp.ServerName || card.ServerInfo.Title != "STEAMCP" || card.ServerInfo.Version != mcp.ServerVersion ||
+		card.ProtocolVersion != mcp.ProtocolVersion ||
+		card.Transport.Type != "streamable-http" || card.Transport.URL != customBase+"/mcp" ||
+		card.Authentication.Mode != "public" ||
+		card.DocumentationURL != customBase+"/llms.txt" ||
+		card.HealthURL != customBase+"/api/v1/health" ||
+		len(card.Tools) != 5 {
+		t.Fatalf("unexpected server-card payload: %+v", card)
+	}
+	gotCosts := make(map[string]int, len(card.Tools))
+	for _, tool := range card.Tools {
+		gotCosts[tool.Name] = tool.Cost
+	}
+	for name, wantCost := range mcp.ToolCosts {
+		if gotCosts[name] != wantCost {
+			t.Fatalf("server-card tool %q expected cost %d, got %d", name, wantCost, gotCosts[name])
+		}
+	}
+
+	// CORS preflight OPTIONS -> 204; POST -> 405.
+	recOpt := httptest.NewRecorder()
+	hCustom.ServeHTTP(recOpt, httptest.NewRequest(http.MethodOptions, "/.well-known/mcp/server-card.json", nil))
+	if recOpt.Code != http.StatusNoContent || recOpt.Header().Get("Access-Control-Allow-Origin") != "*" {
+		t.Fatalf("OPTIONS server-card expected 204 + CORS, got %d %+v", recOpt.Code, recOpt.Header())
+	}
+	recPost := httptest.NewRecorder()
+	hCustom.ServeHTTP(recPost, httptest.NewRequest(http.MethodPost, "/.well-known/mcp/server-card.json", nil))
+	if recPost.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST server-card expected 405, got %d", recPost.Code)
+	}
+
+	// 9. Fallback PublicBaseURL (empty -> https://steam.cubus.sh) + oauth2 mode when AllowAnonymous is false.
+	hDefaultOAuth := NewHandler(Deps{
+		DB:             fakePinger{ok: true},
+		SearchEngine:   fakeEngine{},
+		PublicBaseURL:  "",
+		AllowAnonymous: false,
+	})
+	recDefRobots := httptest.NewRecorder()
+	hDefaultOAuth.ServeHTTP(recDefRobots, httptest.NewRequest(http.MethodGet, "/robots.txt", nil))
+	if !strings.Contains(recDefRobots.Body.String(), "Sitemap: https://steam.cubus.sh/sitemap.xml") {
+		t.Fatalf("empty PublicBaseURL did not fall back to https://steam.cubus.sh in /robots.txt")
+	}
+	recOAuthCard := httptest.NewRecorder()
+	hDefaultOAuth.ServeHTTP(recOAuthCard, httptest.NewRequest(http.MethodGet, "/.well-known/mcp/server-card.json", nil))
+	var oauthCard mcpServerCard
+	if err := json.Unmarshal(recOAuthCard.Body.Bytes(), &oauthCard); err != nil {
+		t.Fatal(err)
+	}
+	if oauthCard.Transport.URL != "https://steam.cubus.sh/mcp" || oauthCard.Authentication.Mode != "oauth2" ||
+		oauthCard.Authentication.ResourceMetadataURL != "https://steam.cubus.sh/.well-known/oauth-protected-resource" {
+		t.Fatalf("unexpected oauth2 server-card: %+v", oauthCard)
+	}
+	recOAuthLLMs := httptest.NewRecorder()
+	hDefaultOAuth.ServeHTTP(recOAuthLLMs, httptest.NewRequest(http.MethodGet, "/llms.txt", nil))
+	if !strings.Contains(recOAuthLLMs.Body.String(), "OAuth 2.1") {
+		t.Fatalf("expected OAuth 2.1 auth mode in /llms.txt when AllowAnonymous=false")
+	}
+
+	// 10. Rate limiting via readLimiter on convention endpoints.
+	now := time.Now()
+	hRL := NewHandler(Deps{
+		DB:           fakePinger{ok: true},
+		SearchEngine: fakeEngine{},
+		ReadLimiter:  NewBoundedIPRateLimiter(1, time.Minute, 16, func() time.Time { return now }),
+	})
+	r1 := httptest.NewRequest(http.MethodGet, "/robots.txt", nil)
+	r1.RemoteAddr = "198.51.100.7:4321"
+	w1 := httptest.NewRecorder()
+	hRL.ServeHTTP(w1, r1)
+	if w1.Code != http.StatusOK {
+		t.Fatalf("first /robots.txt expected 200, got %d", w1.Code)
+	}
+	r2 := httptest.NewRequest(http.MethodGet, "/.well-known/mcp/server-card.json", nil)
+	r2.RemoteAddr = "198.51.100.7:4322"
+	w2 := httptest.NewRecorder()
+	hRL.ServeHTTP(w2, r2)
+	if w2.Code != http.StatusTooManyRequests || w2.Header().Get("Retry-After") == "" {
+		t.Fatalf("second convention request expected 429 + Retry-After, got %d Retry-After=%q", w2.Code, w2.Header().Get("Retry-After"))
+	}
+
+	// 11. index.html <head> convention tags.
+	recIdx := httptest.NewRecorder()
+	hDefaultOAuth.ServeHTTP(recIdx, httptest.NewRequest(http.MethodGet, "/", nil))
+	if recIdx.Code != http.StatusOK || recIdx.Header().Get("Content-Security-Policy") != PublicCSP {
+		t.Fatalf("GET / expected 200 + strict CSP, got %d", recIdx.Code)
+	}
+	idxHTML := recIdx.Body.String()
+	for _, want := range []string{
+		`<meta name="description"`,
+		`<meta name="theme-color" content="#0e0e11">`,
+		`<link rel="canonical" href="https://steam.cubus.sh/">`,
+		`<link rel="manifest" href="/site.webmanifest">`,
+		`<link rel="author" href="/humans.txt">`,
+		`<meta property="og:type" content="website">`,
+		`<meta property="og:site_name" content="STEAMCP">`,
+		`<meta property="og:title"`,
+		`<meta property="og:description"`,
+		`<meta property="og:url" content="https://steam.cubus.sh/">`,
+		`<meta property="og:image" content="https://steam.cubus.sh/static/icons/icon-512.png">`,
+		`<meta name="twitter:card"`,
+		`<meta name="twitter:title"`,
+		`<meta name="twitter:description"`,
+		`<meta name="twitter:image" content="https://steam.cubus.sh/static/icons/icon-512.png">`,
+	} {
+		if !strings.Contains(idxHTML, want) {
+			t.Fatalf("index.html missing head tag %q", want)
+		}
 	}
 }

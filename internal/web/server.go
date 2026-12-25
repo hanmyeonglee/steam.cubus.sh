@@ -434,10 +434,10 @@ func NewHandler(deps Deps) http.Handler {
 		return dbOK, gpuOK, stCopy
 	}
 
-	mcpEndpoint := strings.TrimRight(strings.TrimSpace(deps.PublicBaseURL), "/") + "/mcp"
-	if mcpEndpoint == "/mcp" {
-		mcpEndpoint = "https://steam.cubus.sh/mcp"
-	}
+	baseURL := resolvePublicBaseURL(deps.PublicBaseURL)
+	mcpEndpoint := baseURL + "/mcp"
+
+	registerConventionRoutes(mux, deps, baseURL, readLimiter, enforceLimit)
 
 	// GET /api/v1/health (public status & live MCP global budget telemetry)
 	mux.HandleFunc("GET /api/v1/health", func(w http.ResponseWriter, r *http.Request) {
