@@ -125,10 +125,16 @@ func main() {
 		resourceMetadataURL = oauthServer.ResourceMetadataURL()
 	}
 
+	mcpBearerToken := cfg.MCPBearerToken
+	if cfg.MCPAllowAnonymous && mcpBearerToken != "" {
+		slog.Warn("MCP_ALLOW_ANONYMOUS=true overrides MCP_BEARER_TOKEN; /mcp is publicly accessible without authentication")
+		mcpBearerToken = ""
+	}
+
 	mcpLimiter := mcp.NewGlobalCostLimiter(float64(cfg.MCPGlobalRatePS), cfg.MCPGlobalBurst, nil)
 	mcpHandler, err := mcp.NewHandler(mcp.Deps{
 		SearchEngine:        searchService,
-		BearerToken:         cfg.MCPBearerToken,
+		BearerToken:         mcpBearerToken,
 		OAuthVerifier:       oauthVerifier,
 		ResourceMetadataURL: resourceMetadataURL,
 		PublicBaseURL:       cfg.PublicBaseURL,

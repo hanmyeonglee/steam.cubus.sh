@@ -246,9 +246,6 @@ func Load(getenv func(string) string) (Config, error) {
 	if cfg.MCPAllowAnonymous, err = parseBool(getenv, "MCP_ALLOW_ANONYMOUS", false); err != nil {
 		return Config{}, err
 	}
-	if cfg.MCPAllowAnonymous && cfg.MCPBearerToken != "" {
-		return Config{}, fmt.Errorf("MCP_ALLOW_ANONYMOUS=true cannot be combined with non-empty MCP_BEARER_TOKEN")
-	}
 	if !cfg.MCPAllowAnonymous {
 		if err := validatePublicBaseURLTransport(cfg.PublicBaseURL); err != nil {
 			return Config{}, err
